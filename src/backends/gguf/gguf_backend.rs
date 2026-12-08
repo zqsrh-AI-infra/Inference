@@ -6,8 +6,8 @@ use tracing::info;
 use crate::backends::{BackendType, ModelBackend};
 use crate::config::ModelConfig;
 use crate::inference::{
-    Capability, ChatChoice, ChatMessage, ChatResponse, InferenceError, InferenceRequest,
-    InferenceResponse, Usage,
+    Capability, ChatChoice, ChatMessage, ChatResponse, EmbeddingData, EmbeddingResponse,
+    InferenceError, InferenceRequest, InferenceResponse, Usage,
 };
 
 use super::launcher::{ProcessWorkerLauncher, WorkerHandle, WorkerLauncher};
@@ -109,6 +109,119 @@ impl GgufBackend {
         Ok(self.map_chat_response(upstream)?)
     }
 
+    async fn infer_embedding(
+        &self,
+        input: serde_json::Value,
+    ) -> Result<EmbeddingResponse, InferenceError> {
+        let raw_input = input
+            .get("input")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let embedding_input = parse_embedding_input(&raw_input)?;
+        let base_url = self.ensure_worker().await?;
+
+        let mut body = serde_json::Map::new();
+        body.insert("model".to_string(), serde_json::json!(self.config.id));
+        body.insert("input".to_string(), embedding_input);
+
+        let url = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .post(&url)
+            .json(&serde_json::Value::Object(body))
+            .send()
+            .await
+            .map_err(|e| {
+                InferenceError::BackendError(format!(
+                    "Failed to reach llama-server at {}: {}",
+                    url, e
+                ))
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(InferenceError::BackendError(format!(
+                "llama-server returned {}: {}",
+                status, text
+            )));
+        }
+
+        let upstream: serde_json::Value = response.json().await.map_err(|e| {
+            InferenceError::BackendError(format!("Failed to decode llama-server response: {}", e))
+        })?;
+
+        Ok(self.map_embedding_response(upstream)?)
+    }
+
+    fn map_embedding_response(
+        &self,
+        upstream: serde_json::Value,
+    ) -> Result<EmbeddingResponse, InferenceError> {
+        let data = upstream
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                InferenceError::BackendError(
+                    "llama-server embedding response missing 'data'".to_string(),
+                )
+            })?;
+
+        let mapped_data: Vec<EmbeddingData> = data
+            .iter()
+            .enumerate()
+            .map(|(fallback_index, item)| {
+                let embedding = item
+                    .get("embedding")
+                    .and_then(|v| v.as_array())
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|v| v.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let index = item
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|i| i as usize)
+                    .unwrap_or(fallback_index);
+
+                EmbeddingData {
+                    object: "embedding".to_string(),
+                    embedding,
+                    index,
+                }
+            })
+            .collect();
+
+        let usage = upstream
+            .get("usage")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let usage = Usage {
+            prompt_tokens: usage
+                .get("prompt_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            completion_tokens: usage
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            total_tokens: usage
+                .get("total_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+        };
+
+        Ok(EmbeddingResponse {
+            object: "list".to_string(),
+            data: mapped_data,
+            model: self.config.id.clone(),
+            usage,
+        })
+    }
+
     fn map_chat_response(
         &self,
         upstream: serde_json::Value,
@@ -185,6 +298,49 @@ impl GgufBackend {
     }
 }
 
+fn parse_embedding_input(input: &serde_json::Value) -> Result<serde_json::Value, InferenceError> {
+    match input {
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                return Err(InferenceError::InvalidRequest(
+                    "embedding input string is empty".to_string(),
+                ));
+            }
+            Ok(serde_json::Value::String(s.clone()))
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return Err(InferenceError::InvalidRequest(
+                    "embedding input array is empty".to_string(),
+                ));
+            }
+
+            let mut strings = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => {
+                        if s.is_empty() {
+                            return Err(InferenceError::InvalidRequest(
+                                "embedding input array contains an empty string".to_string(),
+                            ));
+                        }
+                        strings.push(serde_json::Value::String(s.clone()));
+                    }
+                    _ => {
+                        return Err(InferenceError::InvalidRequest(
+                            "embedding input must be a string or an array of strings".to_string(),
+                        ))
+                    }
+                }
+            }
+            Ok(serde_json::Value::Array(strings))
+        }
+        _ => Err(InferenceError::InvalidRequest(
+            "embedding input must be a string or an array of strings".to_string(),
+        )),
+    }
+}
+
 fn parse_messages(input: &serde_json::Value) -> Result<Vec<ChatMessage>, InferenceError> {
     if let Some(msgs) = input
         .get("messages")
@@ -237,9 +393,10 @@ impl ModelBackend for GgufBackend {
                 let response = self.infer_chat(request.input).await?;
                 Ok(InferenceResponse::Chat(response))
             }
-            Capability::Embedding => Err(InferenceError::CapabilityNotSupported(
-                "GGUF embeddings are not yet supported".to_string(),
-            )),
+            Capability::Embedding => {
+                let response = self.infer_embedding(request.input).await?;
+                Ok(InferenceResponse::Embedding(response))
+            }
             _ => Err(InferenceError::CapabilityNotSupported(capability.to_string())),
         }
     }

@@ -441,6 +441,32 @@ mod gguf_sidecar_tests {
         }))
     }
 
+    async fn stub_embeddings(
+        State(state): State<StubState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let count = match body.get("input") {
+            Some(serde_json::Value::Array(items)) => items.len(),
+            _ => 1,
+        };
+        let data: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "object": "embedding",
+                    "embedding": [i as f64 + 0.1, i as f64 + 0.2, i as f64 + 0.3],
+                    "index": i
+                })
+            })
+            .collect();
+        state.received.lock().unwrap().push(body);
+        Json(serde_json::json!({
+            "object": "list",
+            "data": data,
+            "model": "stub-embedding-model",
+            "usage": {"prompt_tokens": 4, "total_tokens": 4}
+        }))
+    }
+
     struct StubWorkerLauncher {
         base_url: String,
         launch_count: Arc<AtomicUsize>,
@@ -509,6 +535,7 @@ mod gguf_sidecar_tests {
         let app = axum::Router::new()
             .route("/health", get(stub_health))
             .route("/v1/chat/completions", post(stub_chat_completions))
+            .route("/v1/embeddings", post(stub_embeddings))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,13 +565,22 @@ mod gguf_sidecar_tests {
     }
 
     fn gguf_load_body(id: &str, path: &PathBuf, load_policy: &str) -> String {
+        gguf_load_body_with_capabilities(id, path, load_policy, &["chat"])
+    }
+
+    fn gguf_load_body_with_capabilities(
+        id: &str,
+        path: &PathBuf,
+        load_policy: &str,
+        capabilities: &[&str],
+    ) -> String {
         serde_json::json!({
             "config": {
                 "id": id,
                 "name": id,
                 "backend": "Gguf",
                 "path": path.to_string_lossy(),
-                "capabilities": ["chat"],
+                "capabilities": capabilities,
                 "load_policy": load_policy
             }
         })
@@ -552,6 +588,16 @@ mod gguf_sidecar_tests {
     }
 
     async fn load_gguf_model(app: &axum::Router, id: &str, path: &PathBuf, load_policy: &str) {
+        load_gguf_model_with_capabilities(app, id, path, load_policy, &["chat"]).await
+    }
+
+    async fn load_gguf_model_with_capabilities(
+        app: &axum::Router,
+        id: &str,
+        path: &PathBuf,
+        load_policy: &str,
+        capabilities: &[&str],
+    ) {
         let response = app
             .clone()
             .oneshot(
@@ -559,7 +605,12 @@ mod gguf_sidecar_tests {
                     .method("POST")
                     .uri("/api/v1/models/load")
                     .header("Content-Type", "application/json")
-                    .body(Body::from(gguf_load_body(id, path, load_policy)))
+                    .body(Body::from(gguf_load_body_with_capabilities(
+                        id,
+                        path,
+                        load_policy,
+                        capabilities,
+                    )))
                     .unwrap(),
             )
             .await
@@ -831,6 +882,186 @@ mod gguf_sidecar_tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(launcher.terminate_count(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_single_string() {
+        let (base_url, received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-single");
+        load_gguf_model_with_capabilities(&app, "embed-model", &path, "lazy", &["embedding"])
+            .await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"embed-model","input":"Hello world"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["object"], "list");
+        let data = json["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["object"], "embedding");
+        assert_eq!(data[0]["index"], 0);
+        assert_eq!(
+            data[0]["embedding"][0].as_f64().unwrap() as f32,
+            0.1_f32
+        );
+        assert_eq!(
+            data[0]["embedding"][1].as_f64().unwrap() as f32,
+            0.2_f32
+        );
+        assert_eq!(json["usage"]["prompt_tokens"], 4);
+        assert_eq!(json["usage"]["completion_tokens"], 0);
+        assert_eq!(json["usage"]["total_tokens"], 4);
+
+        let received_bodies = received.lock().unwrap();
+        assert_eq!(received_bodies.len(), 1);
+        assert_eq!(received_bodies[0]["model"], "embed-model");
+        assert_eq!(received_bodies[0]["input"], "Hello world");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_batch_string_array() {
+        let (base_url, received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-batch");
+        load_gguf_model_with_capabilities(&app, "embed-model", &path, "lazy", &["embedding"])
+            .await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"embed-model","input":["one","two","three"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let data = json["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3);
+        assert_eq!(data[0]["index"], 0);
+        assert_eq!(data[1]["index"], 1);
+        assert_eq!(data[2]["index"], 2);
+        assert_eq!(
+            data[2]["embedding"][0].as_f64().unwrap() as f32,
+            2.1_f32
+        );
+
+        let received_bodies = received.lock().unwrap();
+        assert_eq!(received_bodies.len(), 1);
+        assert_eq!(
+            received_bodies[0]["input"],
+            serde_json::json!(["one", "two", "three"])
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_chat_only_model_rejected_without_worker() {
+        let (base_url, received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("chat-only-embed");
+        load_gguf_model(&app, "chat-only-model", &path, "lazy").await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"chat-only-model","input":"Hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(launcher.launch_count(), 0);
+        assert!(received.lock().unwrap().is_empty());
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("not supported"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_empty_input_rejected_without_worker() {
+        let (base_url, received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-empty");
+        load_gguf_model_with_capabilities(&app, "embed-model", &path, "lazy", &["embedding"])
+            .await;
+
+        let empty_string = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"embed-model","input":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_string.status(), StatusCode::BAD_REQUEST);
+
+        let empty_array = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"embed-model","input":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_array.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(launcher.launch_count(), 0);
+        assert!(received.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_file(&path);
     }

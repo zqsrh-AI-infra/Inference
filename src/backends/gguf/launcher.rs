@@ -1,5 +1,5 @@
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::config::{DeviceType, ModelConfig};
-use crate::inference::InferenceError;
+use crate::inference::{Capability, InferenceError};
 
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_CONTEXT_SIZE: usize = 2048;
@@ -53,18 +53,8 @@ impl WorkerLauncher for ProcessWorkerLauncher {
         let context_size = config.max_sequence_length.unwrap_or(DEFAULT_CONTEXT_SIZE).max(1);
         let gpu_layers = derive_gpu_layers(config);
 
-        let mut child = Command::new(&bin)
-            .arg("-m")
-            .arg(&config.path)
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--ctx-size")
-            .arg(context_size.to_string())
-            .arg("--n-gpu-layers")
-            .arg(gpu_layers.to_string())
-            .arg("--jinja")
+        let mut command = build_llama_server_command(&bin, config, port, context_size, gpu_layers);
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -121,6 +111,36 @@ impl WorkerLauncher for ProcessWorkerLauncher {
             timeout_secs, stderr
         )))
     }
+}
+
+/// Build the llama-server command for a model. Embedding-capable models get
+/// `--embeddings`; chat-only models do not.
+pub fn build_llama_server_command(
+    bin: &Path,
+    config: &ModelConfig,
+    port: u16,
+    context_size: usize,
+    gpu_layers: usize,
+) -> Command {
+    let mut command = Command::new(bin);
+    command
+        .arg("-m")
+        .arg(&config.path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--ctx-size")
+        .arg(context_size.to_string())
+        .arg("--n-gpu-layers")
+        .arg(gpu_layers.to_string())
+        .arg("--jinja");
+
+    if config.capabilities.contains(&Capability::Embedding) {
+        command.arg("--embeddings");
+    }
+
+    command
 }
 
 fn resolve_llama_server_bin(config: &ModelConfig) -> PathBuf {

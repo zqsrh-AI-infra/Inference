@@ -121,4 +121,58 @@ mod tests {
         let result = backend.shutdown().await;
         assert!(result.is_ok());
     }
+
+    #[test]
+    fn test_llama_server_embedding_model_enables_embeddings_flag() {
+        let config: inference_gateway::config::ModelConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": "embed-model",
+                "name": "Embed Model",
+                "backend": "Gguf",
+                "path": "/tmp/model.gguf",
+                "capabilities": ["embedding"]
+            }))
+            .unwrap();
+
+        let command = inference_gateway::backends::gguf::build_llama_server_command(
+            std::path::Path::new("/usr/bin/llama-server"),
+            &config,
+            8080,
+            2048,
+            999,
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+
+        assert!(args.iter().any(|a| a == "--embeddings"));
+    }
+
+    #[test]
+    fn test_llama_server_chat_only_model_omits_embeddings_flag() {
+        let config: inference_gateway::config::ModelConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": "chat-model",
+                "name": "Chat Model",
+                "backend": "Gguf",
+                "path": "/tmp/model.gguf",
+                "capabilities": ["chat"]
+            }))
+            .unwrap();
+
+        let command = inference_gateway::backends::gguf::build_llama_server_command(
+            std::path::Path::new("/usr/bin/llama-server"),
+            &config,
+            8080,
+            2048,
+            999,
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+
+        assert!(!args.iter().any(|a| a == "--embeddings"));
+    }
 }
