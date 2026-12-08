@@ -13,6 +13,7 @@ const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_CONTEXT_SIZE: usize = 2048;
 const OFFLOAD_ALL_LAYERS: usize = 999;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PORT_BIND_ATTEMPTS: u8 = 3;
 
 /// Spawns and health-checks a worker, returning its loopback base URL plus a
 /// shutdown/liveness handle. Production launches `llama-server`; tests inject a
@@ -49,68 +50,101 @@ impl Default for ProcessWorkerLauncher {
 impl WorkerLauncher for ProcessWorkerLauncher {
     async fn launch(&self, config: &ModelConfig) -> Result<Box<dyn WorkerHandle>, InferenceError> {
         let bin = resolve_llama_server_bin(config);
-        let port = reserve_ephemeral_port()?;
-        let context_size = config.max_sequence_length.unwrap_or(DEFAULT_CONTEXT_SIZE).max(1);
+        let context_size = config
+            .max_sequence_length
+            .unwrap_or(DEFAULT_CONTEXT_SIZE)
+            .max(1);
         let gpu_layers = derive_gpu_layers(config);
+        let timeout_secs = config
+            .startup_timeout_secs
+            .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS);
 
-        let mut command = build_llama_server_command(&bin, config, port, context_size, gpu_layers);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
+        for attempt in 1..=PORT_BIND_ATTEMPTS {
+            let port = reserve_ephemeral_port()?;
+            let mut command =
+                build_llama_server_command(&bin, config, port, context_size, gpu_layers);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            // std Command has no kill_on_drop; a drop during launch must kill the process.
+            let mut command = tokio::process::Command::from(command);
+            let mut child = command.kill_on_drop(true).spawn().map_err(|e| {
                 InferenceError::BackendError(format!(
                     "Failed to start llama-server at {:?}: {}",
                     bin, e
                 ))
             })?;
 
-        let stderr_capture = spawn_stderr_reader(&mut child);
+            let stderr_capture = spawn_stderr_reader(child.stderr.take());
+            let base_url = format!("http://127.0.0.1:{}", port);
+            let health_url = format!("{}/health", base_url);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-        let base_url = format!("http://127.0.0.1:{}", port);
-        let health_url = format!("{}/health", base_url);
-        let timeout_secs = config
-            .startup_timeout_secs
-            .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    let stderr = stderr_capture.finish().await;
+                    if address_in_use(&stderr) && attempt < PORT_BIND_ATTEMPTS {
+                        break;
+                    }
+                    return Err(InferenceError::BackendError(format!(
+                        "llama-server exited during startup with status {:?}: {}",
+                        status, stderr
+                    )));
+                }
 
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let stderr = captured_text(&stderr_capture);
-                return Err(InferenceError::BackendError(format!(
-                    "llama-server exited during startup with status {:?}: {}",
-                    status, stderr
-                )));
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return startup_timeout(child, stderr_capture, timeout_secs).await;
+                }
+
+                // 503 and other non-200s are still starting. A stalled send
+                // must not outlive the startup deadline.
+                let ready = match tokio::time::timeout(
+                    remaining,
+                    self.client.get(&health_url).send(),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => response.status() == reqwest::StatusCode::OK,
+                    Ok(Err(_)) => false,
+                    Err(_) => {
+                        return startup_timeout(child, stderr_capture, timeout_secs).await;
+                    }
+                };
+
+                if ready {
+                    return Ok(Box::new(ProcessWorkerHandle {
+                        base_url,
+                        child: Some(child),
+                    }));
+                }
+
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return startup_timeout(child, stderr_capture, timeout_secs).await;
+                }
+                tokio::time::sleep(HEALTH_POLL_INTERVAL.min(remaining)).await;
             }
-
-            let ready = match self.client.get(&health_url).send().await {
-                Ok(response) => response.status() == reqwest::StatusCode::OK,
-                Err(_) => false,
-            };
-
-            if ready {
-                return Ok(Box::new(ProcessWorkerHandle {
-                    base_url,
-                    child: Some(child),
-                }));
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-
-            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
         }
 
-        let stderr = captured_text(&stderr_capture);
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(InferenceError::BackendError(format!(
-            "llama-server failed to become ready within {}s: {}",
-            timeout_secs, stderr
-        )))
+        Err(InferenceError::BackendError(
+            "llama-server exited during startup: address already in use".to_string(),
+        ))
     }
+}
+
+async fn startup_timeout(
+    mut child: tokio::process::Child,
+    stderr_capture: StderrCapture,
+    timeout_secs: u64,
+) -> Result<Box<dyn WorkerHandle>, InferenceError> {
+    let _ = child.kill().await;
+    let stderr = stderr_capture.finish().await;
+    Err(InferenceError::BackendError(format!(
+        "llama-server failed to become ready within {}s: {}",
+        timeout_secs, stderr
+    )))
 }
 
 /// Build the llama-server command for a model. Embedding-capable models get
@@ -151,8 +185,7 @@ fn resolve_llama_server_bin(config: &ModelConfig) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("llama-server"))
 }
 
-// shortcut: reserve-then-release has a tiny port race; llama-server has no
-// port-0 auto-assign mode, so an OS-assigned ephemeral port is the next best.
+// shortcut: bind retries cover the reserve-then-release collision but do not remove it; upgrade if llama-server gains port-0 auto-assign
 fn reserve_ephemeral_port() -> Result<u16, InferenceError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
@@ -171,24 +204,38 @@ fn derive_gpu_layers(config: &ModelConfig) -> usize {
     }
 }
 
-fn spawn_stderr_reader(child: &mut std::process::Child) -> Arc<Mutex<String>> {
-    let capture = Arc::new(Mutex::new(String::new()));
-    let capture_for_thread = capture.clone();
+struct StderrCapture {
+    text: Arc<Mutex<String>>,
+    task: tokio::task::JoinHandle<()>,
+}
 
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(stderr);
-            for line in reader.lines() {
-                if let Ok(line) = line {
-                    let mut guard = capture_for_thread.lock().unwrap();
-                    append_capped(&mut guard, &line);
-                }
-            }
-        });
+impl StderrCapture {
+    async fn finish(self) -> String {
+        let _ = self.task.await;
+        captured_text(&self.text)
     }
+}
 
-    capture
+fn spawn_stderr_reader(stderr: Option<tokio::process::ChildStderr>) -> StderrCapture {
+    let text = Arc::new(Mutex::new(String::new()));
+    let text_for_task = text.clone();
+    let task = tokio::spawn(async move {
+        let Some(stderr) = stderr else {
+            return;
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut guard = text_for_task.lock().unwrap();
+            append_capped(&mut guard, &line);
+        }
+    });
+    StderrCapture { text, task }
+}
+
+fn address_in_use(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("address already in use") || lower.contains("address is in use")
 }
 
 fn append_capped(target: &mut String, line: &str) {
@@ -214,14 +261,16 @@ fn captured_text(capture: &Arc<Mutex<String>>) -> String {
 
 pub struct ProcessWorkerHandle {
     base_url: String,
-    child: Option<std::process::Child>,
+    child: Option<tokio::process::Child>,
 }
 
 impl ProcessWorkerHandle {
     fn kill_child(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.start_kill();
+            while matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
