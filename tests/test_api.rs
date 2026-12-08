@@ -600,12 +600,19 @@ mod gguf_sidecar_tests {
     async fn create_gguf_app(
         launcher: Arc<StubWorkerLauncher>,
     ) -> (axum::Router, Arc<StubWorkerLauncher>) {
+        let (app, launcher, _manager) = create_gguf_app_with_manager(launcher).await;
+        (app, launcher)
+    }
+
+    async fn create_gguf_app_with_manager(
+        launcher: Arc<StubWorkerLauncher>,
+    ) -> (axum::Router, Arc<StubWorkerLauncher>, Arc<ModelManager>) {
         let dyn_launcher: Arc<dyn WorkerLauncher> = launcher.clone();
         let model_manager = Arc::new(ModelManager::with_gguf_launcher(dyn_launcher));
         let scheduler = Arc::new(Scheduler::new(model_manager.clone()));
         let metrics = create_shared_metrics();
-        let app = create_router(model_manager, scheduler, metrics);
-        (app, launcher)
+        let app = create_router(model_manager.clone(), scheduler, metrics);
+        (app, launcher, model_manager)
     }
 
     fn create_dummy_gguf(id: &str) -> PathBuf {
@@ -1183,6 +1190,91 @@ mod gguf_sidecar_tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    fn gguf_load_body_with_idle_ttl(
+        id: &str,
+        path: &PathBuf,
+        idle_ttl_secs: Option<u64>,
+    ) -> String {
+        let mut config = serde_json::json!({
+            "id": id,
+            "name": id,
+            "backend": "Gguf",
+            "path": path.to_string_lossy(),
+            "capabilities": ["chat"],
+            "load_policy": "lazy",
+        });
+        if let Some(ttl) = idle_ttl_secs {
+            config["idle_ttl_secs"] = serde_json::json!(ttl);
+        }
+        serde_json::json!({ "config": config }).to_string()
+    }
+
+    async fn load_gguf_model_with_idle_ttl(
+        app: &axum::Router,
+        id: &str,
+        path: &PathBuf,
+        idle_ttl_secs: Option<u64>,
+    ) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/load")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(gguf_load_body_with_idle_ttl(
+                        id,
+                        path,
+                        idle_ttl_secs,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn assert_model_still_listed(app: &axum::Router, id: &str) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let listed = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == id);
+        assert!(listed, "idle eviction must keep {id} listed");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/models/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["id"], id);
+    }
+
     async fn wait_for<F>(mut condition: F, what: &str)
     where
         F: FnMut() -> bool,
@@ -1648,6 +1740,173 @@ mod gguf_sidecar_tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(launcher.launch_count(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_idle_ttl_stops_sidecar_keeps_registration_and_restarts() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("idle");
+        load_gguf_model_with_idle_ttl(&app, "idle-model", &path, Some(1)).await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("idle-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+        assert_eq!(launcher.terminate_count(), 0);
+
+        wait_for(
+            || launcher.terminate_count() == 1,
+            "idle sidecar to be stopped",
+        )
+        .await;
+        assert_model_still_listed(&app, "idle-model").await;
+
+        let response = app
+            .oneshot(chat_request("idle-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["choices"][0]["message"]["content"], "stub reply");
+        assert_eq!(launcher.launch_count(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_request_is_not_idle_evicted() {
+        let server = spawn_gated_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("inflight");
+        load_gguf_model_with_idle_ttl(&app, "inflight-model", &path, Some(1)).await;
+
+        let pending = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_request("inflight-model")).await.unwrap() })
+        };
+        wait_for(
+            || server.pending_len() == 1,
+            "in-flight request to reach the stub",
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            launcher.terminate_count(),
+            0,
+            "in-flight request must not be idle-evicted"
+        );
+
+        server.release_one();
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+
+        wait_for(
+            || launcher.terminate_count() == 1,
+            "sidecar to stop once the request is idle",
+        )
+        .await;
+        assert_model_still_listed(&app, "inflight-model").await;
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_unset_or_zero_idle_ttl_is_never_evicted() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let ttl_path = create_dummy_gguf("ttl");
+        let zero_path = create_dummy_gguf("zero");
+        let unset_path = create_dummy_gguf("unset");
+        load_gguf_model_with_idle_ttl(&app, "ttl-model", &ttl_path, Some(1)).await;
+        load_gguf_model_with_idle_ttl(&app, "zero-model", &zero_path, Some(0)).await;
+        load_gguf_model_with_idle_ttl(&app, "unset-model", &unset_path, None).await;
+
+        for model in ["ttl-model", "zero-model", "unset-model"] {
+            let response = app.clone().oneshot(chat_request(model)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(launcher.launch_count(), 3);
+
+        wait_for(
+            || launcher.terminate_count() >= 1,
+            "configured idle sidecar to stop",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            launcher.terminate_count(),
+            1,
+            "unset and zero idle_ttl_secs must not stop a sidecar"
+        );
+
+        for model in ["zero-model", "unset-model"] {
+            let response = app.clone().oneshot(chat_request(model)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_model_still_listed(&app, model).await;
+        }
+        assert_eq!(
+            launcher.launch_count(),
+            3,
+            "surviving sidecars must not have been restarted"
+        );
+
+        let _ = std::fs::remove_file(&ttl_path);
+        let _ = std::fs::remove_file(&zero_path);
+        let _ = std::fs::remove_file(&unset_path);
+    }
+
+    #[tokio::test]
+    async fn test_idle_reaper_stops_when_manager_shuts_down() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher, manager) = create_gguf_app_with_manager(launcher).await;
+
+        let path = create_dummy_gguf("reaper-stop");
+        load_gguf_model_with_idle_ttl(&app, "reaper-model", &path, Some(1)).await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("reaper-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+
+        manager.shutdown().await.unwrap();
+        assert_eq!(launcher.terminate_count(), 1);
+        assert_model_still_listed(&app, "reaper-model").await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("reaper-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 2);
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            launcher.terminate_count(),
+            1,
+            "reaper must not evict after manager shutdown"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
