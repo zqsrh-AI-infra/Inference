@@ -48,6 +48,10 @@ pub trait ModelBackend: Send + Sync {
     fn capabilities(&self) -> Vec<Capability>;
 
     async fn warmup(&self) -> Result<(), crate::inference::InferenceError>;
+
+    async fn shutdown(&self) -> Result<(), crate::inference::InferenceError> {
+        Ok(())
+    }
 }
 
 pub type BackendResult<T> = Result<T, crate::inference::InferenceError>;

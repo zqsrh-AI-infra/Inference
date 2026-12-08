@@ -100,16 +100,53 @@ impl ModelManager {
     }
 
     pub async fn unload_model(&self, model_id: &str) -> Result<(), InferenceError> {
-        if let Some(_backend) = self.backends.remove(model_id) {
-            self.model_configs.remove(model_id);
-            info!("Model {} unloaded successfully", model_id);
-            Ok(())
-        } else {
-            Err(InferenceError::ModelNotFound(format!(
+        let backend = self
+            .backends
+            .get(model_id)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| InferenceError::ModelNotFound(format!(
                 "Model {} not found",
                 model_id
-            )))
+            )))?;
+
+        backend.shutdown().await?;
+
+        self.backends.remove(model_id);
+        self.model_configs.remove(model_id);
+        info!("Model {} unloaded successfully", model_id);
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) -> Result<(), InferenceError> {
+        let mut errors = Vec::new();
+        for entry in self.backends.iter() {
+            if let Err(e) = entry.value().shutdown().await {
+                errors.push(format!("{}: {}", entry.key(), e));
+            }
         }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(InferenceError::BackendError(errors.join("; ")))
+        }
+    }
+
+    /// Register an already-constructed backend (used by tests and programmatic loaders).
+    pub fn register_backend(
+        &self,
+        backend: Arc<dyn ModelBackend>,
+    ) -> Result<(), InferenceError> {
+        let info = backend.get_model_info();
+        if self.backends.contains_key(&info.id) {
+            return Err(InferenceError::BackendError(format!(
+                "Model {} is already loaded",
+                info.id
+            )));
+        }
+
+        self.backends.insert(info.id.clone(), backend);
+        Ok(())
     }
 
     pub fn get_model(&self, model_id: &str) -> Option<Arc<dyn ModelBackend>> {

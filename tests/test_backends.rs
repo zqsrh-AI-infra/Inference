@@ -114,4 +114,11 @@ mod tests {
         let result = backend.warmup().await;
         assert!(result.is_ok());
     }
+
+    #[tokio::test]
+    async fn test_model_backend_shutdown_default_noop() {
+        let backend = TestBackend::new("test-model", vec![Capability::Chat]);
+        let result = backend.shutdown().await;
+        assert!(result.is_ok());
+    }
 }

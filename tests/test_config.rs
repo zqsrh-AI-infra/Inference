@@ -122,6 +122,10 @@ mod model_config_tests {
             use_gpu: false,
             max_concurrent_requests: None,
             load_policy: LoadPolicy::Eager,
+            idle_ttl_secs: None,
+            llama_server_bin: None,
+            startup_timeout_secs: None,
+            gpu_layers: None,
         }
     }
 
@@ -152,6 +156,81 @@ mod model_config_tests {
         assert_eq!(config.backend, BackendType::Onnx);
         assert!(config.capabilities.contains(&Capability::Chat));
         assert!(config.capabilities.contains(&Capability::Embedding));
+    }
+
+    #[test]
+    fn test_model_config_load_policy_defaults_to_lazy() {
+        let json = r#"{
+            "id": "qwen-chat",
+            "name": "Qwen Chat",
+            "backend": "Onnx",
+            "path": "/models/qwen.onnx"
+        }"#;
+
+        let config: ModelConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.load_policy, LoadPolicy::Lazy);
+    }
+
+    #[test]
+    fn test_model_config_optional_fields_default_to_none() {
+        let json = r#"{
+            "id": "qwen-chat",
+            "name": "Qwen Chat",
+            "backend": "Onnx",
+            "path": "/models/qwen.onnx"
+        }"#;
+
+        let config: ModelConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.idle_ttl_secs, None);
+        assert_eq!(config.llama_server_bin, None);
+        assert_eq!(config.startup_timeout_secs, None);
+        assert_eq!(config.gpu_layers, None);
+    }
+
+    #[test]
+    fn test_model_config_optional_fields_deserialize() {
+        let json = r#"{
+            "id": "qwen-chat",
+            "name": "Qwen Chat",
+            "backend": "Onnx",
+            "path": "/models/qwen.onnx",
+            "idle_ttl_secs": 120,
+            "llama_server_bin": "/usr/local/bin/llama-server",
+            "startup_timeout_secs": 30,
+            "gpu_layers": 32
+        }"#;
+
+        let config: ModelConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.idle_ttl_secs, Some(120));
+        assert_eq!(
+            config.llama_server_bin,
+            Some(PathBuf::from("/usr/local/bin/llama-server"))
+        );
+        assert_eq!(config.startup_timeout_secs, Some(30));
+        assert_eq!(config.gpu_layers, Some(32));
+    }
+
+    #[test]
+    fn test_model_config_yaml_with_optional_fields() {
+        let yaml = r#"
+id: "gguf-model"
+name: "GGUF Model"
+backend: "Gguf"
+path: "/models/model.gguf"
+capabilities:
+  - chat
+idle_ttl_secs: 300
+llama_server_bin: "llama-server"
+startup_timeout_secs: 45
+gpu_layers: 42
+"#;
+
+        let config: ModelConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.load_policy, LoadPolicy::Lazy);
+        assert_eq!(config.idle_ttl_secs, Some(300));
+        assert_eq!(config.llama_server_bin, Some(PathBuf::from("llama-server")));
+        assert_eq!(config.startup_timeout_secs, Some(45));
+        assert_eq!(config.gpu_layers, Some(42));
     }
 
     #[test]
@@ -207,5 +286,68 @@ mod logging_config_tests {
     fn test_logging_config_default() {
         let config = LoggingConfig::default();
         assert_eq!(config.level, "info");
+    }
+}
+
+#[cfg(test)]
+mod default_model_resolution_tests {
+    use super::*;
+
+    fn config_with_models(default_model: Option<&str>) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.models = vec![ModelConfig {
+            id: "first-model".to_string(),
+            name: "First Model".to_string(),
+            backend: BackendType::Onnx,
+            path: PathBuf::from("/models/first.onnx"),
+            capabilities: vec![],
+            metadata: Default::default(),
+            device: inference_gateway::config::DeviceConfig::default(),
+            batch_size: None,
+            max_sequence_length: None,
+            inference_timeout_secs: 300,
+            use_gpu: false,
+            max_concurrent_requests: None,
+            load_policy: LoadPolicy::Lazy,
+            idle_ttl_secs: None,
+            llama_server_bin: None,
+            startup_timeout_secs: None,
+            gpu_layers: None,
+        }];
+        config.default_model = default_model.map(str::to_string);
+        config
+    }
+
+    #[test]
+    fn test_no_implicit_fallback_to_first_model() {
+        let config = config_with_models(None);
+        assert_eq!(config.resolve_default_model_id(None, None), None);
+    }
+
+    #[test]
+    fn test_cli_model_wins() {
+        let config = config_with_models(Some("config-default"));
+        assert_eq!(
+            config.resolve_default_model_id(Some("cli-model"), Some("env-model")),
+            Some("cli-model".to_string())
+        );
+    }
+
+    #[test]
+    fn test_env_model_wins_over_config_default() {
+        let config = config_with_models(Some("config-default"));
+        assert_eq!(
+            config.resolve_default_model_id(None, Some("env-model")),
+            Some("env-model".to_string())
+        );
+    }
+
+    #[test]
+    fn test_config_default_used() {
+        let config = config_with_models(Some("config-default"));
+        assert_eq!(
+            config.resolve_default_model_id(None, None),
+            Some("config-default".to_string())
+        );
     }
 }

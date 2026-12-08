@@ -87,14 +87,22 @@ pub struct ModelConfig {
     pub max_concurrent_requests: Option<usize>,
     #[serde(default)]
     pub load_policy: LoadPolicy,
+    #[serde(default)]
+    pub idle_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub llama_server_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub gpu_layers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadPolicy {
     #[default]
-    Eager,
     Lazy,
+    Eager,
 }
 
 fn default_inference_timeout() -> u64 {
@@ -129,6 +137,17 @@ impl AppConfig {
         let content = std::fs::read_to_string(path)?;
         let config: AppConfig = serde_yaml::from_str(&content)?;
         Ok(config)
+    }
+
+    pub fn resolve_default_model_id(
+        &self,
+        cli_model: Option<&str>,
+        env_model: Option<&str>,
+    ) -> Option<String> {
+        cli_model
+            .map(str::to_string)
+            .or_else(|| env_model.map(str::to_string))
+            .or_else(|| self.default_model.clone())
     }
 
     pub fn load_or_default(path: Option<PathBuf>) -> Self {

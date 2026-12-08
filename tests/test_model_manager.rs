@@ -9,6 +9,62 @@ pub struct MockBackend {
     model_info: ModelInfo,
 }
 
+pub struct ShutdownTrackingBackend {
+    model_info: ModelInfo,
+    shutdown_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ShutdownTrackingBackend {
+    pub fn new(id: &str, capabilities: Vec<Capability>) -> Self {
+        Self {
+            model_info: ModelInfo {
+                id: id.to_string(),
+                name: id.to_string(),
+                backend: BackendType::Onnx,
+                capabilities,
+                metadata: Default::default(),
+            },
+            shutdown_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn shutdown_count(&self) -> usize {
+        self.shutdown_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelBackend for ShutdownTrackingBackend {
+    async fn infer(
+        &self,
+        _request: InferenceRequest,
+    ) -> Result<InferenceResponse, InferenceError> {
+        Ok(InferenceResponse::Raw(inference_gateway::inference::RawResponse {
+            output: serde_json::json!({}),
+            metadata: Default::default(),
+        }))
+    }
+
+    fn get_model_info(&self) -> ModelInfo {
+        self.model_info.clone()
+    }
+
+    fn capabilities(&self) -> Vec<Capability> {
+        self.model_info.capabilities.clone()
+    }
+
+    async fn warmup(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), InferenceError> {
+        self.shutdown_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 impl MockBackend {
     pub fn new(id: &str, capabilities: Vec<Capability>) -> Self {
         Self {
@@ -74,6 +130,10 @@ fn create_test_model_config(id: &str) -> ModelConfig {
         use_gpu: false,
         max_concurrent_requests: None,
         load_policy: LoadPolicy::Eager,
+        idle_ttl_secs: None,
+        llama_server_bin: None,
+        startup_timeout_secs: None,
+        gpu_layers: None,
     }
 }
 
@@ -155,5 +215,58 @@ mod tests {
         assert_eq!(BackendType::Gguf.to_string(), "gguf");
         assert_eq!(BackendType::Candle.to_string(), "candle");
         assert_eq!(BackendType::TensorRT.to_string(), "tensorrt");
+    }
+
+    #[tokio::test]
+    async fn test_lazy_load_skips_backend_warmup() {
+        let manager = ModelManager::new();
+        let mut config = create_test_model_config("lazy-model");
+        config.load_policy = LoadPolicy::Lazy;
+        config.path = PathBuf::from("/nonexistent/lazy-model.onnx");
+
+        let result = manager.load_model(config).await;
+        assert!(result.is_ok());
+        assert!(manager.is_model_loaded("lazy-model"));
+    }
+
+    #[tokio::test]
+    async fn test_eager_load_invokes_backend_warmup() {
+        let manager = ModelManager::new();
+        let mut config = create_test_model_config("eager-model");
+        config.load_policy = LoadPolicy::Eager;
+        config.path = PathBuf::from("/nonexistent/eager-model.onnx");
+
+        let result = manager.load_model(config).await;
+        assert!(result.is_err());
+        assert!(!manager.is_model_loaded("eager-model"));
+    }
+
+    #[tokio::test]
+    async fn test_unload_invokes_backend_shutdown() {
+        let manager = ModelManager::new();
+        let backend = Arc::new(ShutdownTrackingBackend::new(
+            "spy-model",
+            vec![Capability::Chat],
+        ));
+        manager.register_backend(backend.clone()).unwrap();
+
+        manager.unload_model("spy-model").await.unwrap();
+
+        assert_eq!(backend.shutdown_count(), 1);
+        assert!(!manager.is_model_loaded("spy-model"));
+    }
+
+    #[tokio::test]
+    async fn test_manager_shutdown_invokes_backend_shutdown() {
+        let manager = ModelManager::new();
+        let backend = Arc::new(ShutdownTrackingBackend::new(
+            "spy-model",
+            vec![Capability::Chat],
+        ));
+        manager.register_backend(backend.clone()).unwrap();
+
+        manager.shutdown().await.unwrap();
+
+        assert_eq!(backend.shutdown_count(), 1);
     }
 }

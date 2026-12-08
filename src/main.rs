@@ -42,10 +42,10 @@ fn get_config_path(args: &Args) -> Option<PathBuf> {
 }
 
 fn get_default_model_id(args: &Args, config: &AppConfig) -> Option<String> {
-    args.model.clone()
-        .or_else(|| std::env::var("INFERENCE_DEFAULT_MODEL").ok())
-        .or(config.default_model.clone())
-        .or(config.models.first().map(|m| m.id.clone()))
+    config.resolve_default_model_id(
+        args.model.as_deref(),
+        std::env::var("INFERENCE_DEFAULT_MODEL").ok().as_deref(),
+    )
 }
 
 #[tokio::main]
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("No default model specified, {} models available in config", config.models.len());
     }
 
-    let app = create_router(model_manager, scheduler, metrics);
+    let app = create_router(model_manager.clone(), scheduler, metrics);
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
         .parse()
@@ -101,7 +101,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         _ = shutdown_signal() => {
-            tracing::info!("Shutdown signal received, exiting immediately");
+            tracing::info!("Shutdown signal received, shutting down models");
+            if let Err(e) = model_manager.shutdown().await {
+                tracing::error!("Error during model shutdown: {}", e);
+            }
         }
     }
 
