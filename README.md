@@ -81,6 +81,9 @@ cargo build --release
 # Run
 cargo run
 
+
+cargo run -- --config=config/config.yaml
+
 # Or with custom config
 INFERENCE_CONFIG=/path/to/config.yaml cargo run
 ```

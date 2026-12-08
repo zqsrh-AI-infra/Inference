@@ -4,7 +4,7 @@ server:
   port: 8080
   workers: 4
 
-default_model: "gemma-4-e4b-it"
+# default_model: "gemma-4-e4b-it"
 models:
   - id: "gemma-4-e4b-it"
     name: "Gemma 4B IT"
