@@ -1,7 +1,8 @@
 # 编译产物
 target/
 build/
-docs/
+docs/*
+!docs/agents/
 config/
 dist/
 *.exe
