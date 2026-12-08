@@ -1,4 +1,5 @@
 use crate::backends::{BackendType, ModelBackend, ModelInfo};
+use crate::backends::gguf::WorkerLauncher;
 use crate::inference::{Capability, InferenceError, InferenceRequest, InferenceResponse};
 use crate::config::{LoadPolicy, ModelConfig};
 use dashmap::DashMap;
@@ -18,6 +19,7 @@ pub struct ModelManager {
     model_configs: DashMap<String, ModelConfig>,
     loading_models: DashMap<String, ModelLoadingState>,
     default_model: RwLock<Option<String>>,
+    gguf_launcher: Option<Arc<dyn WorkerLauncher>>,
 }
 
 impl ModelManager {
@@ -27,7 +29,16 @@ impl ModelManager {
             model_configs: DashMap::new(),
             loading_models: DashMap::new(),
             default_model: RwLock::new(None),
+            gguf_launcher: None,
         }
+    }
+
+    /// Construct a manager whose GGUF backends use the injected worker launcher
+    /// (tests inject an HTTP stub so no llama-server binary or GGUF file is needed).
+    pub fn with_gguf_launcher(launcher: Arc<dyn WorkerLauncher>) -> Self {
+        let mut manager = Self::new();
+        manager.gguf_launcher = Some(launcher);
+        manager
     }
 
     pub async fn load_model(&self, config: ModelConfig) -> Result<ModelInfo, InferenceError> {
@@ -59,9 +70,13 @@ impl ModelManager {
                 BackendType::Onnx => {
                     Arc::new(crate::backends::onnx::OnnxBackend::new(&config)?)
                 }
-                BackendType::Gguf => {
-                    Arc::new(crate::backends::gguf::GgufBackend::new(&config)?)
-                }
+                BackendType::Gguf => match &self.gguf_launcher {
+                    Some(launcher) => Arc::new(crate::backends::gguf::GgufBackend::new_with_launcher(
+                        &config,
+                        launcher.clone(),
+                    )?),
+                    None => Arc::new(crate::backends::gguf::GgufBackend::new(&config)?),
+                },
                 BackendType::Candle => {
                     return Err(InferenceError::BackendError(
                         "Candle backend not yet implemented".to_string(),

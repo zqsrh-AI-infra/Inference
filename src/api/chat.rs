@@ -18,6 +18,7 @@ pub async fn chat_completions_handler(
         input: serde_json::json!({
             "messages": request.messages,
             "temperature": request.temperature,
+            "top_p": request.top_p,
             "max_tokens": request.max_tokens,
             "stream": request.stream,
         }),

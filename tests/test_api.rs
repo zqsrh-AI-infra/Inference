@@ -397,3 +397,441 @@ mod rerank_api_tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
+#[cfg(test)]
+mod gguf_sidecar_tests {
+    use super::*;
+
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::Json;
+    use inference_gateway::backends::gguf::{WorkerHandle, WorkerLauncher};
+    use inference_gateway::config::ModelConfig;
+    use inference_gateway::inference::InferenceError;
+
+    #[derive(Clone)]
+    struct StubState {
+        received: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn stub_health() -> Json<serde_json::Value> {
+        Json(serde_json::json!({"status": "ok"}))
+    }
+
+    async fn stub_chat_completions(
+        State(state): State<StubState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        state.received.lock().unwrap().push(body);
+        Json(serde_json::json!({
+            "id": "stub-chat",
+            "object": "chat.completion",
+            "created": 1700000000_u64,
+            "model": "stub-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "stub reply"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        }))
+    }
+
+    struct StubWorkerLauncher {
+        base_url: String,
+        launch_count: Arc<AtomicUsize>,
+        terminate_count: Arc<AtomicUsize>,
+        fail_launch: bool,
+    }
+
+    impl StubWorkerLauncher {
+        fn new(base_url: String, fail_launch: bool) -> Self {
+            Self {
+                base_url,
+                launch_count: Arc::new(AtomicUsize::new(0)),
+                terminate_count: Arc::new(AtomicUsize::new(0)),
+                fail_launch,
+            }
+        }
+
+        fn launch_count(&self) -> usize {
+            self.launch_count.load(Ordering::SeqCst)
+        }
+
+        fn terminate_count(&self) -> usize {
+            self.terminate_count.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl WorkerLauncher for StubWorkerLauncher {
+        async fn launch(
+            &self,
+            _config: &ModelConfig,
+        ) -> Result<Box<dyn WorkerHandle>, InferenceError> {
+            if self.fail_launch {
+                return Err(InferenceError::BackendError(
+                    "llama-server failed to start: test startup failure".to_string(),
+                ));
+            }
+            self.launch_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(StubWorkerHandle {
+                base_url: self.base_url.clone(),
+                terminate_count: self.terminate_count.clone(),
+            }))
+        }
+    }
+
+    struct StubWorkerHandle {
+        base_url: String,
+        terminate_count: Arc<AtomicUsize>,
+    }
+
+    impl WorkerHandle for StubWorkerHandle {
+        fn base_url(&self) -> &str {
+            &self.base_url
+        }
+
+        fn terminate(&mut self) {
+            self.terminate_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_stub_worker() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let state = StubState {
+            received: received.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/health", get(stub_health))
+            .route("/v1/chat/completions", post(stub_chat_completions))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}", addr), received)
+    }
+
+    async fn create_gguf_app(
+        launcher: Arc<StubWorkerLauncher>,
+    ) -> (axum::Router, Arc<StubWorkerLauncher>) {
+        let dyn_launcher: Arc<dyn WorkerLauncher> = launcher.clone();
+        let model_manager = Arc::new(ModelManager::with_gguf_launcher(dyn_launcher));
+        let scheduler = Arc::new(Scheduler::new(model_manager.clone()));
+        let metrics = create_shared_metrics();
+        let app = create_router(model_manager, scheduler, metrics);
+        (app, launcher)
+    }
+
+    fn create_dummy_gguf(id: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("{}-{}.gguf", id, uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"stub").unwrap();
+        path
+    }
+
+    fn gguf_load_body(id: &str, path: &PathBuf, load_policy: &str) -> String {
+        serde_json::json!({
+            "config": {
+                "id": id,
+                "name": id,
+                "backend": "Gguf",
+                "path": path.to_string_lossy(),
+                "capabilities": ["chat"],
+                "load_policy": load_policy
+            }
+        })
+        .to_string()
+    }
+
+    async fn load_gguf_model(app: &axum::Router, id: &str, path: &PathBuf, load_policy: &str) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/load")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(gguf_load_body(id, path, load_policy)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_lazy_launch_on_first_request() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("lazy");
+        load_gguf_model(&app, "lazy-model", &path, "lazy").await;
+        assert_eq!(launcher.launch_count(), 0);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"lazy-model","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["choices"][0]["message"]["content"], "stub reply");
+        assert_eq!(json["usage"]["prompt_tokens"], 7);
+        assert_eq!(json["usage"]["completion_tokens"], 3);
+        assert_eq!(json["usage"]["total_tokens"], 10);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_eager_load_launches_immediately() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("eager");
+        load_gguf_model(&app, "eager-model", &path, "eager").await;
+
+        assert_eq!(launcher.launch_count(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_chat_forwards_parameters_and_usage() {
+        let (base_url, received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("params");
+        load_gguf_model(&app, "params-model", &path, "lazy").await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "model": "params-model",
+                            "messages": [
+                                {"role": "system", "content": "be brief"},
+                                {"role": "user", "content": "hello"}
+                            ],
+                            "temperature": 0.3,
+                            "top_p": 0.8,
+                            "max_tokens": 42,
+                            "stream": false
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["usage"]["prompt_tokens"], 7);
+        assert_eq!(json["usage"]["completion_tokens"], 3);
+        assert_eq!(json["usage"]["total_tokens"], 10);
+
+        let received_bodies = received.lock().unwrap();
+        assert_eq!(received_bodies.len(), 1);
+        let forwarded = &received_bodies[0];
+        assert!((forwarded["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert!((forwarded["top_p"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(forwarded["max_tokens"], 42);
+        assert_eq!(forwarded["stream"], false);
+        assert_eq!(forwarded["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(forwarded["messages"][0]["role"], "system");
+        assert_eq!(forwarded["messages"][0]["content"], "be brief");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_inference_accepts_messages_and_plain_string() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("inference");
+        load_gguf_model(&app, "inference-model", &path, "lazy").await;
+
+        let messages_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/inference")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"inference-model","input":{"messages":[{"role":"user","content":"hi"}]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(messages_response.status(), StatusCode::OK);
+
+        let string_response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/inference")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"inference-model","input":"hello"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(string_response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_missing_file_returns_clear_error() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = PathBuf::from("/nonexistent/missing.gguf");
+        load_gguf_model(&app, "missing-model", &path, "lazy").await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"missing-model","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(launcher.launch_count(), 0);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("Model file not found"));
+    }
+
+    #[tokio::test]
+    async fn test_gguf_startup_failure_returns_clear_error() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, true));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("fail");
+        load_gguf_model(&app, "fail-model", &path, "lazy").await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"fail-model","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(launcher.launch_count(), 0);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"]
+            .as_str()
+            .unwrap()
+            .contains("test startup failure"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_unload_terminates_worker() {
+        let (base_url, _received) = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("unload");
+        load_gguf_model(&app, "unload-model", &path, "lazy").await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"unload-model","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/unload")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model_id": "unload-model"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.terminate_count(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
