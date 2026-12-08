@@ -401,17 +401,26 @@ mod rerank_api_tests {
 mod gguf_sidecar_tests {
     use super::*;
 
+    use std::collections::VecDeque;
     use std::path::PathBuf;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use axum::extract::State;
+    use axum::response::Response;
     use axum::routing::{get, post};
     use axum::Json;
+    use bytes::Bytes;
+    use futures_util::Stream;
     use inference_gateway::backends::gguf::{WorkerHandle, WorkerLauncher};
     use inference_gateway::config::ModelConfig;
     use inference_gateway::inference::InferenceError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
 
     #[derive(Clone)]
     struct StubState {
@@ -468,20 +477,34 @@ mod gguf_sidecar_tests {
     }
 
     struct StubWorkerLauncher {
-        base_url: String,
+        base_url: Mutex<String>,
         launch_count: Arc<AtomicUsize>,
         terminate_count: Arc<AtomicUsize>,
         fail_launch: bool,
+        launch_delay: Option<Duration>,
     }
 
     impl StubWorkerLauncher {
         fn new(base_url: String, fail_launch: bool) -> Self {
+            Self::with_launch_delay(base_url, fail_launch, None)
+        }
+
+        fn with_launch_delay(
+            base_url: String,
+            fail_launch: bool,
+            launch_delay: Option<Duration>,
+        ) -> Self {
             Self {
-                base_url,
+                base_url: Mutex::new(base_url),
                 launch_count: Arc::new(AtomicUsize::new(0)),
                 terminate_count: Arc::new(AtomicUsize::new(0)),
                 fail_launch,
+                launch_delay,
             }
+        }
+
+        fn set_base_url(&self, base_url: String) {
+            *self.base_url.lock().unwrap() = base_url;
         }
 
         fn launch_count(&self) -> usize {
@@ -505,8 +528,11 @@ mod gguf_sidecar_tests {
                 ));
             }
             self.launch_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.launch_delay {
+                tokio::time::sleep(delay).await;
+            }
             Ok(Box::new(StubWorkerHandle {
-                base_url: self.base_url.clone(),
+                base_url: self.base_url.lock().unwrap().clone(),
                 terminate_count: self.terminate_count.clone(),
             }))
         }
@@ -527,7 +553,21 @@ mod gguf_sidecar_tests {
         }
     }
 
-    async fn spawn_stub_worker() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    struct StubWorkerServer {
+        base_url: String,
+        received: Arc<Mutex<Vec<serde_json::Value>>>,
+        shutdown_tx: Option<oneshot::Sender<()>>,
+    }
+
+    impl StubWorkerServer {
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    async fn spawn_stub_worker() -> StubWorkerServer {
         let received = Arc::new(Mutex::new(Vec::new()));
         let state = StubState {
             received: received.clone(),
@@ -540,11 +580,21 @@ mod gguf_sidecar_tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
         });
 
-        (format!("http://{}", addr), received)
+        StubWorkerServer {
+            base_url: format!("http://{}", addr),
+            received,
+            shutdown_tx: Some(shutdown_tx),
+        }
     }
 
     async fn create_gguf_app(
@@ -620,7 +670,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_lazy_launch_on_first_request() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
@@ -659,7 +710,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_eager_load_launches_immediately() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
@@ -673,7 +725,9 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_chat_forwards_parameters_and_usage() {
-        let (base_url, received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
+        let received = server.received.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, _launcher) = create_gguf_app(launcher).await;
 
@@ -730,7 +784,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_inference_accepts_messages_and_plain_string() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, _launcher) = create_gguf_app(launcher).await;
 
@@ -773,7 +828,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_missing_file_returns_clear_error() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
@@ -806,7 +862,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_startup_failure_returns_clear_error() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, true));
         let (app, launcher) = create_gguf_app(launcher).await;
 
@@ -844,7 +901,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_unload_terminates_worker() {
-        let (base_url, _received) = spawn_stub_worker().await;
+        let server = spawn_stub_worker().await;
+        let base_url = server.base_url.clone();
         let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
@@ -888,8 +946,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_embeddings_single_string() {
-        let (base_url, received) = spawn_stub_worker().await;
-        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
         let (app, _launcher) = create_gguf_app(launcher).await;
 
         let path = create_dummy_gguf("embed-single");
@@ -931,7 +989,7 @@ mod gguf_sidecar_tests {
         assert_eq!(json["usage"]["completion_tokens"], 0);
         assert_eq!(json["usage"]["total_tokens"], 4);
 
-        let received_bodies = received.lock().unwrap();
+        let received_bodies = server.received.lock().unwrap();
         assert_eq!(received_bodies.len(), 1);
         assert_eq!(received_bodies[0]["model"], "embed-model");
         assert_eq!(received_bodies[0]["input"], "Hello world");
@@ -941,8 +999,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_embeddings_batch_string_array() {
-        let (base_url, received) = spawn_stub_worker().await;
-        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
         let (app, _launcher) = create_gguf_app(launcher).await;
 
         let path = create_dummy_gguf("embed-batch");
@@ -979,7 +1037,7 @@ mod gguf_sidecar_tests {
             2.1_f32
         );
 
-        let received_bodies = received.lock().unwrap();
+        let received_bodies = server.received.lock().unwrap();
         assert_eq!(received_bodies.len(), 1);
         assert_eq!(
             received_bodies[0]["input"],
@@ -991,8 +1049,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_embeddings_chat_only_model_rejected_without_worker() {
-        let (base_url, received) = spawn_stub_worker().await;
-        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
         let path = create_dummy_gguf("chat-only-embed");
@@ -1012,7 +1070,7 @@ mod gguf_sidecar_tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(launcher.launch_count(), 0);
-        assert!(received.lock().unwrap().is_empty());
+        assert!(server.received.lock().unwrap().is_empty());
 
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -1025,8 +1083,8 @@ mod gguf_sidecar_tests {
 
     #[tokio::test]
     async fn test_gguf_embeddings_empty_input_rejected_without_worker() {
-        let (base_url, received) = spawn_stub_worker().await;
-        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
         let (app, launcher) = create_gguf_app(launcher).await;
 
         let path = create_dummy_gguf("embed-empty");
@@ -1061,7 +1119,535 @@ mod gguf_sidecar_tests {
         assert_eq!(empty_array.status(), StatusCode::BAD_REQUEST);
 
         assert_eq!(launcher.launch_count(), 0);
-        assert!(received.lock().unwrap().is_empty());
+        assert!(server.received.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn chat_request(model: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/chat/completions")
+            .header("Content-Type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                model
+            )))
+            .unwrap()
+    }
+
+    fn gguf_load_body_with_timeout(
+        id: &str,
+        path: &PathBuf,
+        load_policy: &str,
+        inference_timeout_secs: u64,
+    ) -> String {
+        serde_json::json!({
+            "config": {
+                "id": id,
+                "name": id,
+                "backend": "Gguf",
+                "path": path.to_string_lossy(),
+                "capabilities": ["chat"],
+                "load_policy": load_policy,
+                "inference_timeout_secs": inference_timeout_secs
+            }
+        })
+        .to_string()
+    }
+
+    async fn load_gguf_model_with_timeout(
+        app: &axum::Router,
+        id: &str,
+        path: &PathBuf,
+        load_policy: &str,
+        inference_timeout_secs: u64,
+    ) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/load")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(gguf_load_body_with_timeout(
+                        id,
+                        path,
+                        load_policy,
+                        inference_timeout_secs,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn wait_for<F>(mut condition: F, what: &str)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[derive(Clone)]
+    struct GatedState {
+        received: Arc<Mutex<Vec<serde_json::Value>>>,
+        pending: Arc<Mutex<VecDeque<oneshot::Sender<()>>>>,
+    }
+
+    async fn gated_chat_completions(
+        State(state): State<GatedState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        state.received.lock().unwrap().push(body);
+        let (tx, rx) = oneshot::channel::<()>();
+        state.pending.lock().unwrap().push_back(tx);
+        let _ = rx.await;
+        Json(serde_json::json!({
+            "id": "gated-chat",
+            "object": "chat.completion",
+            "created": 1700000000_u64,
+            "model": "stub-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "gated reply"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }))
+    }
+
+    struct GatedStubServer {
+        base_url: String,
+        pending: Arc<Mutex<VecDeque<oneshot::Sender<()>>>>,
+    }
+
+    impl GatedStubServer {
+        fn pending_len(&self) -> usize {
+            self.pending.lock().unwrap().len()
+        }
+
+        fn release_one(&self) {
+            let sender = self.pending.lock().unwrap().pop_front().expect("no pending request");
+            let _ = sender.send(());
+        }
+    }
+
+    async fn spawn_gated_stub_worker() -> GatedStubServer {
+        let state = GatedState {
+            received: Arc::new(Mutex::new(Vec::new())),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+        };
+        let app = axum::Router::new()
+            .route("/health", get(stub_health))
+            .route("/v1/chat/completions", post(gated_chat_completions))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        GatedStubServer {
+            base_url: format!("http://{}", addr),
+            pending: state.pending,
+        }
+    }
+
+    struct DropSignal {
+        tx: Option<oneshot::Sender<()>>,
+    }
+
+    impl Stream for DropSignal {
+        type Item = Result<Bytes, std::convert::Infallible>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct TimeoutState {
+        calls: Arc<AtomicUsize>,
+        drop_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    async fn timeout_chat_completions(
+        State(state): State<TimeoutState>,
+        Json(_body): Json<serde_json::Value>,
+    ) -> Response {
+        let call = state.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            let (tx, rx) = oneshot::channel::<()>();
+            *state.drop_rx.lock().unwrap() = Some(rx);
+            let stream = DropSignal { tx: Some(tx) };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap();
+        }
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(Bytes::from(
+                serde_json::json!({
+                    "id": "fast-chat",
+                    "object": "chat.completion",
+                    "created": 1700000000_u64,
+                    "model": "stub-model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "fast reply"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                })
+                .to_string(),
+            )))
+            .unwrap()
+    }
+
+    struct TimeoutStubServer {
+        base_url: String,
+        drop_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl TimeoutStubServer {
+        fn take_drop_rx(&self) -> Option<oneshot::Receiver<()>> {
+            self.drop_rx.lock().unwrap().take()
+        }
+    }
+
+    async fn spawn_timeout_stub_worker() -> TimeoutStubServer {
+        let state = TimeoutState {
+            calls: Arc::new(AtomicUsize::new(0)),
+            drop_rx: Arc::new(Mutex::new(None)),
+        };
+        let app = axum::Router::new()
+            .route("/health", get(stub_health))
+            .route("/v1/chat/completions", post(timeout_chat_completions))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        TimeoutStubServer {
+            base_url: format!("http://{}", addr),
+            drop_rx: state.drop_rx,
+        }
+    }
+
+    async fn spawn_transport_error_stub_worker() -> (String, Arc<AtomicUsize>) {
+        // A raw TCP stub is the deterministic way to force a connection-level
+        // (transport) failure: axum/hyper turns a streaming body error into an
+        // HTTP 502, which the backend correctly treats as a live worker.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_task = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
+                };
+                let calls = calls_for_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match socket.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = request.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    if path == "/health" {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        return;
+                    }
+
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        // Simulate a transport failure mid-response: send a valid
+                        // head with an over-long content-length, then close the
+                        // connection so the client hits an incomplete body error.
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+                            )
+                            .await;
+                        drop(socket);
+                        return;
+                    }
+
+                    let body = serde_json::json!({
+                        "id": "recovered-chat",
+                        "object": "chat.completion",
+                        "created": 1700000000_u64,
+                        "model": "stub-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "recovered reply"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{}", addr), calls)
+    }
+
+    #[tokio::test]
+    async fn test_gguf_concurrent_cold_start_coalesces_and_health_stays_responsive() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::with_launch_delay(
+            server.base_url.clone(),
+            false,
+            Some(Duration::from_millis(500)),
+        ));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("coalesce");
+        load_gguf_model(&app, "coalesce-model", &path, "lazy").await;
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                app.oneshot(chat_request("coalesce-model")).await.unwrap()
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let health_start = tokio::time::Instant::now();
+        let health_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_response.status(), StatusCode::OK);
+        assert!(
+            health_start.elapsed() < Duration::from_millis(300),
+            "health must not block on cold start"
+        );
+
+        for handle in handles {
+            let response = handle.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        assert_eq!(launcher.launch_count(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_max_concurrent_requests_serializes_inference() {
+        let server = spawn_gated_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("serialize");
+        load_gguf_model(&app, "serialize-model", &path, "lazy").await;
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(chat_request("serialize-model")).await.unwrap()
+            })
+        };
+        wait_for(|| server.pending_len() == 1, "first request to reach the stub").await;
+
+        let second = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(chat_request("serialize-model")).await.unwrap()
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            server.pending_len(),
+            1,
+            "second request must wait for the concurrency permit"
+        );
+
+        server.release_one();
+        let first_response = first.await.unwrap();
+        assert_eq!(first_response.status(), StatusCode::OK);
+
+        wait_for(|| server.pending_len() == 1, "second request to reach the stub").await;
+        server.release_one();
+        let second_response = second.await.unwrap();
+        assert_eq!(second_response.status(), StatusCode::OK);
+
+        assert_eq!(launcher.launch_count(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_timeout_aborts_request_and_releases_permit() {
+        let server = spawn_timeout_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("timeout");
+        load_gguf_model_with_timeout(&app, "timeout-model", &path, "lazy", 1).await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("timeout-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        wait_for(
+            || server.drop_rx.lock().unwrap().is_some(),
+            "stub to register the slow request",
+        )
+        .await;
+        let drop_rx = server.take_drop_rx().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drop_rx)
+            .await
+            .expect("stub should observe the upstream request being aborted")
+            .expect("drop signal sender was dropped without signalling");
+
+        let response = app
+            .oneshot(chat_request("timeout-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_per_request_timeout_override() {
+        let server = spawn_timeout_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("override");
+        load_gguf_model(&app, "override-model", &path, "lazy").await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/inference")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"override-model","input":"hi","parameters":{"timeout_secs":1}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_recovers_after_worker_exit() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("crash");
+        load_gguf_model(&app, "crash-model", &path, "lazy").await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("crash-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 1);
+
+        server.shutdown().await;
+
+        let fresh_server = spawn_stub_worker().await;
+        launcher.set_base_url(fresh_server.base_url.clone());
+
+        let response = app
+            .oneshot(chat_request("crash-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_recovers_after_transport_error() {
+        let (base_url, calls) = spawn_transport_error_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("transport");
+        load_gguf_model(&app, "transport-model", &path, "lazy").await;
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("transport-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(launcher.launch_count(), 1);
+
+        let response = app
+            .oneshot(chat_request("transport-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_file(&path);
     }

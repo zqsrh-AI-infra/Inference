@@ -37,6 +37,9 @@ pub enum InferenceError {
 
     #[error("Inference error: {0}")]
     InferenceExecutionError(String),
+
+    #[error("Inference request timed out: {0}")]
+    InferenceTimeout(String),
 }
 
 impl IntoResponse for InferenceError {
@@ -52,6 +55,7 @@ impl IntoResponse for InferenceError {
             InferenceError::IoError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             InferenceError::TokenizationError(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             InferenceError::InferenceExecutionError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+            InferenceError::InferenceTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, self.to_string()),
         };
 
         let body = Json(json!({
