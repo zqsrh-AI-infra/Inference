@@ -16,9 +16,15 @@ use tracing::info;
 use crate::config::ModelConfig;
 use crate::inference::InferenceError;
 
-use super::launcher::{WorkerHandle, WorkerLauncher};
+use super::worker::{WorkerHandle, WorkerLauncher};
 
 const IDLE_REAPER_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRequirement {
+    AnyExisting,
+    Directory,
+}
 
 /// The live worker plus a generation tag used to reset a stale handle without
 /// clobbering a concurrent respawn.
@@ -40,6 +46,7 @@ struct Activity {
 struct Inner {
     config: ModelConfig,
     launcher: Arc<dyn WorkerLauncher>,
+    path_requirement: PathRequirement,
     /// Async so cold starts coalesce: concurrent callers queue here while the
     /// first one launches. Idle eviction also takes it, which makes
     /// "check idle, then terminate" atomic against `acquire`'s relaunch path.
@@ -62,11 +69,20 @@ pub struct WorkerLease {
 
 impl WorkerSupervisor {
     /// Starts the idle reaper when `idle_ttl_secs` is set and non-zero and a
-    /// tokio runtime is available.
+    /// tokio runtime is available. Defaults to [`PathRequirement::AnyExisting`].
     pub fn new(config: &ModelConfig, launcher: Arc<dyn WorkerLauncher>) -> Self {
+        Self::new_with_path_requirement(config, launcher, PathRequirement::AnyExisting)
+    }
+
+    pub fn new_with_path_requirement(
+        config: &ModelConfig,
+        launcher: Arc<dyn WorkerLauncher>,
+        path_requirement: PathRequirement,
+    ) -> Self {
         let inner = Arc::new(Inner {
             config: config.clone(),
             launcher,
+            path_requirement,
             worker: tokio::sync::Mutex::new(WorkerState {
                 slot: None,
                 next_generation: 0,
@@ -164,7 +180,17 @@ impl Inner {
             )));
         }
 
-        info!("Launching llama-server for model: {}", self.config.id);
+        if self.path_requirement == PathRequirement::Directory && !self.config.path.is_dir() {
+            return Err(InferenceError::BackendError(format!(
+                "Model path must be a directory: {:?}",
+                self.config.path
+            )));
+        }
+
+        info!(
+            "Launching {} worker for model: {}",
+            self.config.backend, self.config.id
+        );
         let handle = self.launcher.launch(&self.config).await?;
         let base_url = handle.base_url().to_string();
         let generation = state.next_generation;

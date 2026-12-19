@@ -6,7 +6,9 @@ pub use crate::inference::{Capability, InferenceRequest, InferenceResponse};
 
 pub mod onnx;
 pub mod gguf;
+pub mod mlx;
 pub mod candle;
+pub mod sidecar;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -21,6 +23,8 @@ pub struct ModelInfo {
 pub enum BackendType {
     Onnx,
     Gguf,
+    #[serde(alias = "mlx", alias = "MLX")]
+    Mlx,
     Candle,
     TensorRT,
 }
@@ -30,6 +34,7 @@ impl std::fmt::Display for BackendType {
         match self {
             BackendType::Onnx => write!(f, "onnx"),
             BackendType::Gguf => write!(f, "gguf"),
+            BackendType::Mlx => write!(f, "mlx"),
             BackendType::Candle => write!(f, "candle"),
             BackendType::TensorRT => write!(f, "tensorrt"),
         }

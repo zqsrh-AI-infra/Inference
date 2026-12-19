@@ -134,6 +134,8 @@ fn create_test_model_config(id: &str) -> ModelConfig {
         llama_server_bin: None,
         startup_timeout_secs: None,
         gpu_layers: None,
+        mlx_server_bin: None,
+        mlx_server_args: vec![],
     }
 }
 
@@ -213,6 +215,7 @@ mod tests {
     fn test_backend_type_display() {
         assert_eq!(BackendType::Onnx.to_string(), "onnx");
         assert_eq!(BackendType::Gguf.to_string(), "gguf");
+        assert_eq!(BackendType::Mlx.to_string(), "mlx");
         assert_eq!(BackendType::Candle.to_string(), "candle");
         assert_eq!(BackendType::TensorRT.to_string(), "tensorrt");
     }
@@ -268,5 +271,98 @@ mod tests {
         manager.shutdown().await.unwrap();
 
         assert_eq!(backend.shutdown_count(), 1);
+    }
+
+    struct CountingLauncher {
+        launches: Arc<std::sync::atomic::AtomicUsize>,
+        terminations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingLauncher {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                launches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                terminations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn terminations(&self) -> usize {
+            self.terminations.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct CountingHandle {
+        terminations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl inference_gateway::backends::sidecar::WorkerHandle for CountingHandle {
+        fn base_url(&self) -> &str {
+            "http://127.0.0.1:0"
+        }
+
+        fn terminate(&mut self) {
+            self.terminations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl inference_gateway::backends::sidecar::WorkerLauncher for CountingLauncher {
+        async fn launch(
+            &self,
+            _config: &ModelConfig,
+        ) -> Result<Box<dyn inference_gateway::backends::sidecar::WorkerHandle>, InferenceError>
+        {
+            self.launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(CountingHandle {
+                terminations: self.terminations.clone(),
+            }))
+        }
+    }
+
+    fn create_temp_model_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn test_mlx_lazy_load_skips_launch_and_eager_warms_up() {
+        let dir = create_temp_model_dir("mlx-mgr");
+        let launcher = CountingLauncher::new();
+        let manager = ModelManager::with_mlx_launcher(launcher.clone());
+
+        let mut lazy_config = create_test_model_config("mlx-lazy");
+        lazy_config.backend = BackendType::Mlx;
+        lazy_config.path = dir.clone();
+        lazy_config.load_policy = LoadPolicy::Lazy;
+
+        let info = manager.load_model(lazy_config).await.unwrap();
+        assert_eq!(info.backend, BackendType::Mlx);
+        assert_eq!(launcher.launches(), 0);
+
+        let mut eager_config = create_test_model_config("mlx-eager");
+        eager_config.backend = BackendType::Mlx;
+        eager_config.path = dir.clone();
+        eager_config.load_policy = LoadPolicy::Eager;
+
+        manager.load_model(eager_config).await.unwrap();
+        assert_eq!(launcher.launches(), 1);
+
+        manager.unload_model("mlx-eager").await.unwrap();
+        assert_eq!(launcher.terminations(), 1);
+        assert!(!manager.is_model_loaded("mlx-eager"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

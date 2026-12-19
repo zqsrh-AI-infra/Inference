@@ -12,7 +12,7 @@ Inference Gateway is a unified model inference service built with Rust, designed
 
 ### Features
 
-- **Multi-Backend Support**: ONNX, GGUF (llama.cpp), Candle (reserved)
+- **Multi-Backend Support**: ONNX, GGUF (llama.cpp), MLX (sidecar), Candle (reserved)
 - **Unified API**: OpenAI-compatible Chat Completions, Embeddings, and Rerank endpoints
 - **Dynamic Model Management**: Load/unload models at runtime
 - **Backend Plugin Architecture**: Easy to extend with new model backends
@@ -70,6 +70,27 @@ models:
     capabilities:
       - chat
       - embedding
+
+  # MLX Chat (mlx_lm.server / python3 -m mlx_lm server)
+  - id: "qwen-mlx-chat"
+    name: "Qwen MLX Chat"
+    backend: mlx
+    path: "/path/to/mlx-chat-model-dir"
+    capabilities:
+      - chat
+    # mlx_server_bin: "mlx_lm.server"  # or "python3"
+    # mlx_server_args: ["--max-tokens", "1024"]
+
+  # MLX Embedding (mlx-openai-server / vllm-mlx)
+  - id: "bge-mlx-embed"
+    name: "BGE MLX Embedding"
+    backend: mlx
+    path: "/path/to/mlx-embedding-model-dir"
+    capabilities:
+      - embedding
+    mlx_server_bin: "mlx-openai-server"
+    # metadata:
+    #   upstream_model: "mlx-community/bge-large-en-v1.5-4bit"
 ```
 
 ### Quick Start
@@ -94,6 +115,7 @@ INFERENCE_CONFIG=/path/to/config.yaml cargo run
 |-------------|---------|--------|
 | ONNX | onnxruntime-rs | ✅ Implemented |
 | GGUF | llama.cpp-rs | ✅ Implemented |
+| MLX | MLX sidecar (`mlx_lm.server` / `python3 -m mlx_lm server` / `mlx-openai-server` / `vllm-mlx`) | ✅ Implemented |
 | Safetensors | Candle | 🔜 Reserved |
 | TorchScript | tch-rs | 🔜 Reserved |
 | TensorRT | TensorRT Backend | 🔜 Reserved |
@@ -125,7 +147,7 @@ Inference Gateway 是一个基于 Rust 构建的统一模型推理服务，旨�
 
 ### 功能特性
 
-- **多后端支持**: ONNX, GGUF (llama.cpp), Candle (预留)
+- **多后端支持**: ONNX, GGUF (llama.cpp), MLX (sidecar), Candle (预留)
 - **统一 API**: 兼容 OpenAI 的 Chat Completions、Embeddings 和 Rerank 接口
 - **动态模型管理**: 运行时加载/卸载模型
 - **后端插件架构**: 易于扩展新的模型后端
@@ -183,6 +205,27 @@ models:
     capabilities:
       - chat
       - embedding
+
+  # MLX Chat (mlx_lm.server / python3 -m mlx_lm server)
+  - id: "qwen-mlx-chat"
+    name: "Qwen MLX Chat"
+    backend: mlx
+    path: "/path/to/mlx-chat-model-dir"
+    capabilities:
+      - chat
+    # mlx_server_bin: "mlx_lm.server"  # or "python3"
+    # mlx_server_args: ["--max-tokens", "1024"]
+
+  # MLX Embedding (mlx-openai-server / vllm-mlx)
+  - id: "bge-mlx-embed"
+    name: "BGE MLX Embedding"
+    backend: mlx
+    path: "/path/to/mlx-embedding-model-dir"
+    capabilities:
+      - embedding
+    mlx_server_bin: "mlx-openai-server"
+    # metadata:
+    #   upstream_model: "mlx-community/bge-large-en-v1.5-4bit"
 ```
 
 ### 快速开始
@@ -204,6 +247,7 @@ INFERENCE_CONFIG=/path/to/config.yaml cargo run
 |---------|--------|------|
 | ONNX | onnxruntime-rs | ✅ 已实现 |
 | GGUF | llama.cpp-rs | ✅ 已实现 |
+| MLX | MLX sidecar (`mlx_lm.server` / `python3 -m mlx_lm server` / `mlx-openai-server` / `vllm-mlx`) | ✅ 已实现 |
 | Safetensors | Candle | 🔜 预留 |
 | TorchScript | tch-rs | 🔜 预留 |
 | TensorRT | TensorRT Backend | 🔜 预留 |
@@ -235,8 +279,10 @@ src/
 │   └── routes.rs          # 路由配置
 ├── backends/              # 后端插件架构
 │   ├── mod.rs            # ModelBackend trait
+│   ├── sidecar/          # 共享 sidecar 生命周期与 OpenAI HTTP 客户端
 │   ├── onnx/             # ONNX 后端
 │   ├── gguf/             # GGUF 后端
+│   ├── mlx/              # MLX 后端 (sidecar)
 │   └── candle/           # Candle 后端 (预留)
 ├── config/                # 配置管理
 ├── inference/             # 推理类型和错误处理

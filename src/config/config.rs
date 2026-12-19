@@ -95,6 +95,10 @@ pub struct ModelConfig {
     pub startup_timeout_secs: Option<u64>,
     #[serde(default)]
     pub gpu_layers: Option<usize>,
+    #[serde(default)]
+    pub mlx_server_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub mlx_server_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]

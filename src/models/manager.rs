@@ -1,4 +1,4 @@
-use crate::backends::gguf::WorkerLauncher;
+use crate::backends::sidecar::WorkerLauncher;
 use crate::backends::{BackendType, ModelBackend, ModelInfo};
 use crate::config::{LoadPolicy, ModelConfig};
 use crate::inference::{Capability, InferenceError, InferenceRequest, InferenceResponse};
@@ -7,6 +7,9 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
+
+pub type BackendFactory =
+    Arc<dyn Fn(&ModelConfig) -> Result<Arc<dyn ModelBackend>, InferenceError> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct ModelLoadingState {
@@ -19,26 +22,69 @@ pub struct ModelManager {
     model_configs: Arc<DashMap<String, ModelConfig>>,
     loading_models: DashMap<String, ModelLoadingState>,
     default_model: RwLock<Option<String>>,
-    gguf_launcher: Option<Arc<dyn WorkerLauncher>>,
+    factories: HashMap<BackendType, BackendFactory>,
 }
 
 impl ModelManager {
     pub fn new() -> Self {
+        let mut factories: HashMap<BackendType, BackendFactory> = HashMap::new();
+        factories.insert(
+            BackendType::Onnx,
+            Arc::new(|config| Ok(Arc::new(crate::backends::onnx::OnnxBackend::new(config)?))),
+        );
+        factories.insert(
+            BackendType::Gguf,
+            Arc::new(|config| Ok(Arc::new(crate::backends::gguf::GgufBackend::new(config)?))),
+        );
+        factories.insert(
+            BackendType::Mlx,
+            Arc::new(|config| Ok(Arc::new(crate::backends::mlx::MlxBackend::new(config)?))),
+        );
+
         Self {
             backends: Arc::new(DashMap::new()),
             model_configs: Arc::new(DashMap::new()),
             loading_models: DashMap::new(),
             default_model: RwLock::new(None),
-            gguf_launcher: None,
+            factories,
         }
+    }
+
+    pub fn with_backend_factory(mut self, backend: BackendType, factory: BackendFactory) -> Self {
+        self.factories.insert(backend, factory);
+        self
     }
 
     /// Construct a manager whose GGUF backends use the injected worker launcher
     /// (tests inject an HTTP stub so no llama-server binary or GGUF file is needed).
     pub fn with_gguf_launcher(launcher: Arc<dyn WorkerLauncher>) -> Self {
-        let mut manager = Self::new();
-        manager.gguf_launcher = Some(launcher);
-        manager
+        Self::new().with_backend_factory(
+            BackendType::Gguf,
+            Arc::new(move |config| {
+                Ok(Arc::new(
+                    crate::backends::gguf::GgufBackend::new_with_launcher(
+                        config,
+                        launcher.clone(),
+                    )?,
+                ))
+            }),
+        )
+    }
+
+    /// Construct a manager whose MLX backends use the injected worker launcher
+    /// (tests inject an HTTP stub so no MLX server binary or model weights are needed).
+    pub fn with_mlx_launcher(launcher: Arc<dyn WorkerLauncher>) -> Self {
+        Self::new().with_backend_factory(
+            BackendType::Mlx,
+            Arc::new(move |config| {
+                Ok(Arc::new(
+                    crate::backends::mlx::MlxBackend::new_with_launcher(
+                        config,
+                        launcher.clone(),
+                    )?,
+                ))
+            }),
+        )
     }
 
     pub async fn load_model(&self, config: ModelConfig) -> Result<ModelInfo, InferenceError> {
@@ -69,28 +115,13 @@ impl ModelManager {
         info!("Loading model {} from {:?}", model_id, config.path);
 
         let result = async {
-            let backend: Arc<dyn ModelBackend> = match config.backend {
-                BackendType::Onnx => Arc::new(crate::backends::onnx::OnnxBackend::new(&config)?),
-                BackendType::Gguf => match &self.gguf_launcher {
-                    Some(launcher) => {
-                        Arc::new(crate::backends::gguf::GgufBackend::new_with_launcher(
-                            &config,
-                            launcher.clone(),
-                        )?)
-                    }
-                    None => Arc::new(crate::backends::gguf::GgufBackend::new(&config)?),
-                },
-                BackendType::Candle => {
-                    return Err(InferenceError::BackendError(
-                        "Candle backend not yet implemented".to_string(),
-                    ));
-                }
-                BackendType::TensorRT => {
-                    return Err(InferenceError::BackendError(
-                        "TensorRT backend not yet implemented".to_string(),
-                    ));
-                }
-            };
+            let factory = self.factories.get(&config.backend).ok_or_else(|| {
+                InferenceError::BackendError(format!(
+                    "{:?} backend not yet implemented",
+                    config.backend
+                ))
+            })?;
+            let backend: Arc<dyn ModelBackend> = factory(&config)?;
 
             let is_lazy = config.load_policy == LoadPolicy::Lazy;
 

@@ -126,6 +126,8 @@ mod model_config_tests {
             llama_server_bin: None,
             startup_timeout_secs: None,
             gpu_layers: None,
+            mlx_server_bin: None,
+            mlx_server_args: vec![],
         }
     }
 
@@ -185,6 +187,8 @@ mod model_config_tests {
         assert_eq!(config.llama_server_bin, None);
         assert_eq!(config.startup_timeout_secs, None);
         assert_eq!(config.gpu_layers, None);
+        assert_eq!(config.mlx_server_bin, None);
+        assert!(config.mlx_server_args.is_empty());
     }
 
     #[test]
@@ -231,6 +235,42 @@ gpu_layers: 42
         assert_eq!(config.llama_server_bin, Some(PathBuf::from("llama-server")));
         assert_eq!(config.startup_timeout_secs, Some(45));
         assert_eq!(config.gpu_layers, Some(42));
+    }
+
+    #[test]
+    fn test_mlx_backend_type_aliases() {
+        for raw in ["\"Mlx\"", "\"mlx\"", "\"MLX\""] {
+            let backend: BackendType = serde_json::from_str(raw).unwrap();
+            assert_eq!(backend, BackendType::Mlx);
+        }
+    }
+
+    #[test]
+    fn test_model_config_yaml_with_mlx_fields() {
+        let yaml = r#"
+id: "mlx-model"
+name: "MLX Model"
+backend: "mlx"
+path: "/models/mlx-model"
+capabilities:
+  - chat
+mlx_server_bin: "/usr/local/bin/mlx_lm.server"
+mlx_server_args:
+  - "--max-tokens"
+  - "1024"
+"#;
+
+        let config: ModelConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.backend, BackendType::Mlx);
+        assert_eq!(config.load_policy, LoadPolicy::Lazy);
+        assert_eq!(
+            config.mlx_server_bin,
+            Some(PathBuf::from("/usr/local/bin/mlx_lm.server"))
+        );
+        assert_eq!(
+            config.mlx_server_args,
+            vec!["--max-tokens".to_string(), "1024".to_string()]
+        );
     }
 
     #[test]
@@ -313,6 +353,8 @@ mod default_model_resolution_tests {
             llama_server_bin: None,
             startup_timeout_secs: None,
             gpu_layers: None,
+            mlx_server_bin: None,
+            mlx_server_args: vec![],
         }];
         config.default_model = default_model.map(str::to_string);
         config

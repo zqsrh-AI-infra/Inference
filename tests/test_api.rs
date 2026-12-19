@@ -2151,4 +2151,198 @@ mod gguf_sidecar_tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    async fn create_mlx_app(
+        launcher: Arc<StubWorkerLauncher>,
+    ) -> (axum::Router, Arc<StubWorkerLauncher>) {
+        let dyn_launcher: Arc<dyn WorkerLauncher> = launcher.clone();
+        let model_manager = Arc::new(ModelManager::with_mlx_launcher(dyn_launcher));
+        let scheduler = Arc::new(Scheduler::new(model_manager.clone()));
+        let metrics = create_shared_metrics();
+        let app = create_router(model_manager.clone(), scheduler, metrics);
+        (app, launcher)
+    }
+
+    fn create_dummy_mlx_dir(id: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{}-mlx-{}", id, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn load_mlx_model(
+        app: &axum::Router,
+        id: &str,
+        dir: &PathBuf,
+        capabilities: &[&str],
+        metadata: serde_json::Value,
+    ) {
+        let body = serde_json::json!({
+            "config": {
+                "id": id,
+                "name": id,
+                "backend": "Mlx",
+                "path": dir.to_string_lossy(),
+                "capabilities": capabilities,
+                "metadata": metadata,
+                "load_policy": "lazy",
+            }
+        })
+        .to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/load")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_mlx_chat_sends_model_path_and_unload_terminates_worker() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_mlx_app(launcher).await;
+
+        let dir = create_dummy_mlx_dir("chat");
+        load_mlx_model(&app, "mlx-chat", &dir, &["chat"], serde_json::json!({})).await;
+        assert_eq!(launcher.launch_count(), 0);
+
+        let response = app
+            .clone()
+            .oneshot(chat_request("mlx-chat"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["model"], "mlx-chat");
+        assert!(json["choices"][0]["message"]["content"].is_string());
+        assert_eq!(json["usage"]["total_tokens"], 10);
+
+        let received = server.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0]["model"], dir.to_string_lossy().as_ref());
+
+        let unload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/models/unload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model_id": "mlx-chat"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unload.status(), StatusCode::OK);
+        assert_eq!(launcher.terminate_count(), 1);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mlx_embedding_and_upstream_model_override() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_mlx_app(launcher).await;
+
+        let dir = create_dummy_mlx_dir("embed");
+        load_mlx_model(
+            &app,
+            "mlx-embed",
+            &dir,
+            &["embedding"],
+            serde_json::json!({"upstream_model": "custom/embed-model"}),
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mlx-embed",
+                            "input": ["hello", "world"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["model"], "mlx-embed");
+        assert_eq!(json["data"].as_array().unwrap().len(), 2);
+
+        let received = server.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0]["model"], "custom/embed-model");
+        assert_eq!(received[0]["input"], serde_json::json!(["hello", "world"]));
+        assert_eq!(launcher.launch_count(), 1);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mlx_invalid_request_rejected_before_launch() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_mlx_app(launcher).await;
+
+        let dir = create_dummy_mlx_dir("invalid");
+        load_mlx_model(
+            &app,
+            "mlx-chat-invalid",
+            &dir,
+            &["chat"],
+            serde_json::json!({}),
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mlx-chat-invalid",
+                            "messages": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(launcher.launch_count(), 0);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -389,3 +389,305 @@ mod launcher_startup {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod mlx_backend {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use inference_gateway::backends::mlx::{build_mlx_server_command, MlxBackend, MlxProcessLauncher};
+    use inference_gateway::backends::sidecar::{WorkerHandle, WorkerLauncher};
+    use inference_gateway::backends::ModelBackend;
+    use inference_gateway::config::ModelConfig;
+    use inference_gateway::inference::InferenceError;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-backend-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mlx_config(path: &Path, capabilities: &[&str], extra_args: &[&str]) -> ModelConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "mlx-test",
+            "name": "MLX Test",
+            "backend": "Mlx",
+            "path": path,
+            "capabilities": capabilities,
+            "mlx_server_args": extra_args,
+        }))
+        .unwrap()
+    }
+
+    fn command_args(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_build_mlx_server_command_variants() {
+        let model_dir = Path::new("/models/qwen-mlx");
+
+        let mlx_lm = build_mlx_server_command(
+            Path::new("/usr/local/bin/mlx_lm.server"),
+            &mlx_config(model_dir, &["chat"], &["--max-tokens", "512"]),
+            9001,
+        );
+        assert_eq!(
+            command_args(&mlx_lm),
+            vec![
+                "--model",
+                "/models/qwen-mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9001",
+                "--max-tokens",
+                "512",
+            ]
+        );
+
+        let python = build_mlx_server_command(
+            Path::new("/usr/bin/python3"),
+            &mlx_config(model_dir, &["chat"], &["--temp", "0"]),
+            9002,
+        );
+        assert_eq!(
+            command_args(&python),
+            vec![
+                "-m",
+                "mlx_lm",
+                "server",
+                "--model",
+                "/models/qwen-mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9002",
+                "--temp",
+                "0",
+            ]
+        );
+
+        let openai_chat = build_mlx_server_command(
+            Path::new("mlx-openai-server"),
+            &mlx_config(model_dir, &["chat"], &[]),
+            9003,
+        );
+        assert_eq!(
+            command_args(&openai_chat),
+            vec![
+                "launch",
+                "--model-path",
+                "/models/qwen-mlx",
+                "--model-type",
+                "lm",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9003",
+            ]
+        );
+
+        let openai_embed = build_mlx_server_command(
+            Path::new("mlx-openai-server"),
+            &mlx_config(model_dir, &["embedding"], &[]),
+            9004,
+        );
+        assert_eq!(
+            command_args(&openai_embed),
+            vec![
+                "launch",
+                "--model-path",
+                "/models/qwen-mlx",
+                "--model-type",
+                "embeddings",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9004",
+            ]
+        );
+
+        let openai_explicit = build_mlx_server_command(
+            Path::new("mlx-openai-server"),
+            &mlx_config(model_dir, &["chat"], &["--model-type=multimodal"]),
+            9005,
+        );
+        let explicit_args = command_args(&openai_explicit);
+        assert_eq!(
+            explicit_args
+                .iter()
+                .filter(|a| a.starts_with("--model-type"))
+                .count(),
+            1,
+            "should not duplicate --model-type: {explicit_args:?}"
+        );
+        assert!(explicit_args.contains(&"--model-type=multimodal".to_string()));
+
+        let vllm_mlx = build_mlx_server_command(
+            Path::new("/opt/bin/vllm-mlx"),
+            &mlx_config(model_dir, &["chat", "embedding"], &[]),
+            9006,
+        );
+        assert_eq!(
+            command_args(&vllm_mlx),
+            vec![
+                "serve",
+                "/models/qwen-mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9006",
+            ]
+        );
+    }
+
+    struct NeverCalledLauncher {
+        launches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorkerLauncher for NeverCalledLauncher {
+        async fn launch(
+            &self,
+            _config: &ModelConfig,
+        ) -> Result<Box<dyn WorkerHandle>, InferenceError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Err(InferenceError::BackendError(
+                "should not be launched".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mlx_requires_existing_directory() {
+        let dir = scratch_dir("path-check");
+        let missing = dir.join("does-not-exist");
+        let file = dir.join("weights.safetensors");
+        std::fs::write(&file, b"not-a-dir").unwrap();
+
+        let launcher = Arc::new(NeverCalledLauncher {
+            launches: AtomicUsize::new(0),
+        });
+
+        let missing_backend =
+            MlxBackend::new_with_launcher(&mlx_config(&missing, &["chat"], &[]), launcher.clone())
+                .unwrap();
+        let err = missing_backend.warmup().await.unwrap_err().to_string();
+        assert!(err.contains("Model file not found"), "{err}");
+
+        let file_backend =
+            MlxBackend::new_with_launcher(&mlx_config(&file, &["chat"], &[]), launcher.clone())
+                .unwrap();
+        let err = file_backend.warmup().await.unwrap_err().to_string();
+        assert!(err.contains("Model path must be a directory"), "{err}");
+
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn test_mlx_process_launcher_starts_and_terminates_stub() {
+        let dir = scratch_dir("launch");
+        let model_dir = dir.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let pid_file = dir.join("pid");
+        let args_file = dir.join("args.json");
+        let script = dir.join("fake_mlx_server");
+
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+open(r'''{}''', 'w').write(str(os.getpid()))
+open(r'''{}''', 'w').write(json.dumps(sys.argv[1:]))
+port = int(sys.argv[sys.argv.index('--port') + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{{"status":"ok"}}')
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
+"#,
+            pid_file.display(),
+            args_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let config: ModelConfig = serde_json::from_value(serde_json::json!({
+            "id": "mlx-stub",
+            "name": "MLX Stub",
+            "backend": "Mlx",
+            "path": model_dir,
+            "capabilities": ["chat"],
+            "mlx_server_bin": script,
+            "mlx_server_args": ["--max-tokens", "64"],
+            "startup_timeout_secs": 10,
+        }))
+        .unwrap();
+
+        let launcher = MlxProcessLauncher::new();
+        let mut handle = launcher.launch(&config).await.unwrap();
+
+        let args: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&args_file).unwrap()).unwrap();
+        assert_eq!(args[0], "--model");
+        assert_eq!(args[1], model_dir.to_string_lossy());
+        assert!(args.contains(&"--host".to_string()));
+        assert!(args.contains(&"127.0.0.1".to_string()));
+        assert!(args.contains(&"--port".to_string()));
+        assert!(args.contains(&"--max-tokens".to_string()));
+        assert!(args.contains(&"64".to_string()));
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        handle.terminate();
+
+        let mut dead = false;
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "mlx stub pid {pid} still alive after terminate");
+    }
+}

@@ -16,6 +16,21 @@ models:
       device_type: "auto"
     inference_timeout_secs: 60
     use_gpu: true
+  # - id: "qwen-mlx"
+  #   name: "Qwen MLX"
+  #   backend: "Mlx"
+  #   path: "/path/to/mlx-model-dir"
+  #   capabilities:
+  #     - chat
+  #   # Optional: mlx_lm.server, python3, mlx-openai-server, vllm-mlx, or custom script
+  #   mlx_server_bin: "python3"
+  #   mlx_server_args:
+  #     - "--max-tokens"
+  #     - "1024"
+  #   inference_timeout_secs: 120
+  #   startup_timeout_secs: 120
+  #   # metadata:
+  #   #   upstream_model: "mlx-community/Qwen2.5-7B-Instruct-4bit"
 logging:
   level: "info"
   format: "pretty"
