@@ -1143,10 +1143,23 @@ mod gguf_sidecar_tests {
             .unwrap()
     }
 
-    fn gguf_load_body_with_timeout(
+    fn embeddings_request(model: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/embeddings")
+            .header("Content-Type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"{}","input":"hello"}}"#,
+                model
+            )))
+            .unwrap()
+    }
+
+    fn gguf_load_body_with_capabilities_and_timeout(
         id: &str,
         path: &PathBuf,
         load_policy: &str,
+        capabilities: &[&str],
         inference_timeout_secs: u64,
     ) -> String {
         serde_json::json!({
@@ -1155,7 +1168,7 @@ mod gguf_sidecar_tests {
                 "name": id,
                 "backend": "Gguf",
                 "path": path.to_string_lossy(),
-                "capabilities": ["chat"],
+                "capabilities": capabilities,
                 "load_policy": load_policy,
                 "inference_timeout_secs": inference_timeout_secs
             }
@@ -1170,6 +1183,25 @@ mod gguf_sidecar_tests {
         load_policy: &str,
         inference_timeout_secs: u64,
     ) {
+        load_gguf_model_with_capabilities_and_timeout(
+            app,
+            id,
+            path,
+            load_policy,
+            &["chat"],
+            inference_timeout_secs,
+        )
+        .await;
+    }
+
+    async fn load_gguf_model_with_capabilities_and_timeout(
+        app: &axum::Router,
+        id: &str,
+        path: &PathBuf,
+        load_policy: &str,
+        capabilities: &[&str],
+        inference_timeout_secs: u64,
+    ) {
         let response = app
             .clone()
             .oneshot(
@@ -1177,10 +1209,11 @@ mod gguf_sidecar_tests {
                     .method("POST")
                     .uri("/api/v1/models/load")
                     .header("Content-Type", "application/json")
-                    .body(Body::from(gguf_load_body_with_timeout(
+                    .body(Body::from(gguf_load_body_with_capabilities_and_timeout(
                         id,
                         path,
                         load_policy,
+                        capabilities,
                         inference_timeout_secs,
                     )))
                     .unwrap(),
@@ -1418,6 +1451,41 @@ mod gguf_sidecar_tests {
             .unwrap()
     }
 
+    async fn timeout_embeddings(
+        State(state): State<TimeoutState>,
+        Json(_body): Json<serde_json::Value>,
+    ) -> Response {
+        let call = state.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            let (tx, rx) = oneshot::channel::<()>();
+            *state.drop_rx.lock().unwrap() = Some(rx);
+            let stream = DropSignal { tx: Some(tx) };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap();
+        }
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(Bytes::from(
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "object": "embedding",
+                        "embedding": [0.1, 0.2, 0.3],
+                        "index": 0
+                    }],
+                    "model": "stub-embedding-model",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1}
+                })
+                .to_string(),
+            )))
+            .unwrap()
+    }
+
     struct TimeoutStubServer {
         base_url: String,
         drop_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
@@ -1437,6 +1505,7 @@ mod gguf_sidecar_tests {
         let app = axum::Router::new()
             .route("/health", get(stub_health))
             .route("/v1/chat/completions", post(timeout_chat_completions))
+            .route("/v1/embeddings", post(timeout_embeddings))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1500,18 +1569,31 @@ mod gguf_sidecar_tests {
                         return;
                     }
 
-                    let body = serde_json::json!({
-                        "id": "recovered-chat",
-                        "object": "chat.completion",
-                        "created": 1700000000_u64,
-                        "model": "stub-model",
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "recovered reply"},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-                    })
+                    let body = if path == "/v1/embeddings" {
+                        serde_json::json!({
+                            "object": "list",
+                            "data": [{
+                                "object": "embedding",
+                                "embedding": [0.1, 0.2, 0.3],
+                                "index": 0
+                            }],
+                            "model": "stub-embedding-model",
+                            "usage": {"prompt_tokens": 1, "total_tokens": 1}
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": "recovered-chat",
+                            "object": "chat.completion",
+                            "created": 1700000000_u64,
+                            "model": "stub-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "recovered reply"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })
+                    }
                     .to_string();
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -1740,6 +1822,165 @@ mod gguf_sidecar_tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(launcher.launch_count(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_chat_invalid_input_rejected_without_worker() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("chat-invalid");
+        load_gguf_model(&app, "chat-model", &path, "lazy").await;
+
+        let empty_messages = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/chat/completions")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"chat-model","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_messages.status(), StatusCode::BAD_REQUEST);
+
+        let empty_object = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/inference")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"model":"chat-model","input":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_object.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(launcher.launch_count(), 0);
+        assert!(server.received.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_chat_embedding_only_model_rejected_without_worker() {
+        let server = spawn_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-only-chat");
+        load_gguf_model_with_capabilities(&app, "embed-only-model", &path, "lazy", &["embedding"])
+            .await;
+
+        let response = app
+            .oneshot(chat_request("embed-only-model"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(launcher.launch_count(), 0);
+        assert!(server.received.lock().unwrap().is_empty());
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("not supported"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_timeout_aborts_request_and_releases_permit() {
+        let server = spawn_timeout_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(server.base_url.clone(), false));
+        let (app, _launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-timeout");
+        load_gguf_model_with_capabilities_and_timeout(
+            &app,
+            "embed-timeout-model",
+            &path,
+            "lazy",
+            &["embedding"],
+            1,
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .oneshot(embeddings_request("embed-timeout-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        wait_for(
+            || server.drop_rx.lock().unwrap().is_some(),
+            "stub to register the slow embedding request",
+        )
+        .await;
+        let drop_rx = server.take_drop_rx().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drop_rx)
+            .await
+            .expect("stub should observe the upstream embedding request being aborted")
+            .expect("drop signal sender was dropped without signalling");
+
+        let response = app
+            .oneshot(embeddings_request("embed-timeout-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_gguf_embeddings_recovers_after_transport_error() {
+        let (base_url, calls) = spawn_transport_error_stub_worker().await;
+        let launcher = Arc::new(StubWorkerLauncher::new(base_url, false));
+        let (app, launcher) = create_gguf_app(launcher).await;
+
+        let path = create_dummy_gguf("embed-transport");
+        load_gguf_model_with_capabilities(
+            &app,
+            "embed-transport-model",
+            &path,
+            "lazy",
+            &["embedding"],
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .oneshot(embeddings_request("embed-transport-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(launcher.launch_count(), 1);
+
+        let response = app
+            .oneshot(embeddings_request("embed-transport-model"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(launcher.launch_count(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_file(&path);
     }

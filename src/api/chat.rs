@@ -16,6 +16,7 @@ pub async fn chat_completions_handler(
     let inference_request = InferenceRequest {
         model: request.model.clone(),
         input: serde_json::json!({
+            "capability": "chat",
             "messages": request.messages,
             "temperature": request.temperature,
             "top_p": request.top_p,

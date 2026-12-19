@@ -15,6 +15,11 @@ use crate::inference::{
 use super::launcher::{ProcessWorkerLauncher, WorkerLauncher};
 use super::worker_supervisor::{WorkerLease, WorkerSupervisor};
 
+struct UpstreamRequest {
+    path: &'static str,
+    body: serde_json::Value,
+}
+
 pub struct GgufBackend {
     config: ModelConfig,
     supervisor: WorkerSupervisor,
@@ -41,23 +46,23 @@ impl GgufBackend {
         })
     }
 
-    async fn infer_chat(
+    fn prepare_request(
         &self,
-        input: serde_json::Value,
-        parameters: &HashMap<String, serde_json::Value>,
-    ) -> Result<ChatResponse, InferenceError> {
-        let lease = self.supervisor.acquire().await?;
+        capability: Capability,
+        input: &serde_json::Value,
+    ) -> Result<UpstreamRequest, InferenceError> {
+        match capability {
+            Capability::Chat => self.build_chat_request(input),
+            Capability::Embedding => self.build_embedding_request(input),
+            _ => Err(InferenceError::CapabilityNotSupported(capability.to_string())),
+        }
+    }
 
-        // Own the concurrency permit for the whole upstream request lifecycle so
-        // it is released exactly once, after success, failure, or timeout.
-        let _permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| InferenceError::BackendError("Inference semaphore closed".to_string()))?;
-
-        let messages = parse_messages(&input)?;
+    fn build_chat_request(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<UpstreamRequest, InferenceError> {
+        let messages = parse_messages(input)?;
         let temperature = input
             .get("temperature")
             .and_then(|v| v.as_f64())
@@ -77,13 +82,60 @@ impl GgufBackend {
             body.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
         }
 
-        let url = format!("{}/v1/chat/completions", lease.base_url().trim_end_matches('/'));
-        let timeout_secs = self.resolve_timeout_secs(parameters);
-        let body = serde_json::Value::Object(body);
+        Ok(UpstreamRequest {
+            path: "/v1/chat/completions",
+            body: serde_json::Value::Object(body),
+        })
+    }
 
-        let upstream = tokio::time::timeout(
+    fn build_embedding_request(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<UpstreamRequest, InferenceError> {
+        let raw_input = input
+            .get("input")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let embedding_input = parse_embedding_input(&raw_input)?;
+
+        let mut body = serde_json::Map::new();
+        body.insert("model".to_string(), serde_json::json!(self.config.id));
+        body.insert("input".to_string(), embedding_input);
+
+        Ok(UpstreamRequest {
+            path: "/v1/embeddings",
+            body: serde_json::Value::Object(body),
+        })
+    }
+
+    async fn execute_upstream(
+        &self,
+        request: &UpstreamRequest,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, InferenceError> {
+        // Acquire the lease before waiting for a concurrency permit so queued
+        // callers count as in-flight and cannot be idle-evicted while waiting.
+        let lease = self.supervisor.acquire().await?;
+
+        // Own the concurrency permit for the whole upstream request lifecycle so
+        // it is released exactly once, after success, failure, or timeout.
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| InferenceError::BackendError("Inference semaphore closed".to_string()))?;
+
+        let url = format!(
+            "{}{}",
+            lease.base_url().trim_end_matches('/'),
+            request.path
+        );
+
+        // Bound only the upstream HTTP round trip, not launch or permit queueing.
+        tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            self.post_chat(&url, &body, &lease),
+            self.post_json(&url, &request.body, &lease),
         )
         .await
         .map_err(|_| {
@@ -91,12 +143,10 @@ impl GgufBackend {
                 "Inference for model '{}' timed out after {}s",
                 self.config.id, timeout_secs
             ))
-        })??;
-
-        Ok(self.map_chat_response(upstream)?)
+        })?
     }
 
-    async fn post_chat(
+    async fn post_json(
         &self,
         url: &str,
         body: &serde_json::Value,
@@ -146,48 +196,18 @@ impl GgufBackend {
             .unwrap_or(self.config.inference_timeout_secs)
     }
 
-    async fn infer_embedding(
+    fn map_response(
         &self,
-        input: serde_json::Value,
-        parameters: &HashMap<String, serde_json::Value>,
-    ) -> Result<EmbeddingResponse, InferenceError> {
-        // Validate before launch so a bad embedding input does not start a worker.
-        let raw_input = input
-            .get("input")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let embedding_input = parse_embedding_input(&raw_input)?;
-        let lease = self.supervisor.acquire().await?;
-
-        // Same permit + timeout policy as infer_chat; post_chat owns stale-handle reset.
-        let _permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| InferenceError::BackendError("Inference semaphore closed".to_string()))?;
-
-        let mut body = serde_json::Map::new();
-        body.insert("model".to_string(), serde_json::json!(self.config.id));
-        body.insert("input".to_string(), embedding_input);
-
-        let url = format!("{}/v1/embeddings", lease.base_url().trim_end_matches('/'));
-        let timeout_secs = self.resolve_timeout_secs(parameters);
-        let body = serde_json::Value::Object(body);
-
-        let upstream = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            self.post_chat(&url, &body, &lease),
-        )
-        .await
-        .map_err(|_| {
-            InferenceError::InferenceTimeout(format!(
-                "Inference for model '{}' timed out after {}s",
-                self.config.id, timeout_secs
-            ))
-        })??;
-
-        Ok(self.map_embedding_response(upstream)?)
+        capability: Capability,
+        upstream: serde_json::Value,
+    ) -> Result<InferenceResponse, InferenceError> {
+        match capability {
+            Capability::Chat => Ok(InferenceResponse::Chat(self.map_chat_response(upstream)?)),
+            Capability::Embedding => Ok(InferenceResponse::Embedding(
+                self.map_embedding_response(upstream)?,
+            )),
+            _ => Err(InferenceError::CapabilityNotSupported(capability.to_string())),
+        }
     }
 
     fn map_embedding_response(
@@ -231,24 +251,7 @@ impl GgufBackend {
             })
             .collect();
 
-        let usage = upstream
-            .get("usage")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        let usage = Usage {
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            total_tokens: usage
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-        };
+        let usage = parse_usage(&upstream);
 
         Ok(EmbeddingResponse {
             object: "list".to_string(),
@@ -307,21 +310,7 @@ impl GgufBackend {
             })
             .collect();
 
-        let usage = upstream.get("usage").cloned().unwrap_or_else(|| serde_json::json!({}));
-        let usage = Usage {
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            total_tokens: usage
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-        };
+        let usage = parse_usage(&upstream);
 
         Ok(ChatResponse {
             id,
@@ -331,6 +320,27 @@ impl GgufBackend {
             choices: mapped_choices,
             usage,
         })
+    }
+}
+
+fn parse_usage(upstream: &serde_json::Value) -> Usage {
+    let usage = upstream
+        .get("usage")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Usage {
+        prompt_tokens: usage
+            .get("prompt_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        completion_tokens: usage
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        total_tokens: usage
+            .get("total_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
     }
 }
 
@@ -423,18 +433,12 @@ impl ModelBackend for GgufBackend {
         request: InferenceRequest,
     ) -> Result<InferenceResponse, InferenceError> {
         let capability = self.determine_capability(&request.input)?;
-
-        match capability {
-            Capability::Chat => {
-                let response = self.infer_chat(request.input, &request.parameters).await?;
-                Ok(InferenceResponse::Chat(response))
-            }
-            Capability::Embedding => {
-                let response = self.infer_embedding(request.input, &request.parameters).await?;
-                Ok(InferenceResponse::Embedding(response))
-            }
-            _ => Err(InferenceError::CapabilityNotSupported(capability.to_string())),
-        }
+        let upstream_request = self.prepare_request(capability, &request.input)?;
+        let timeout_secs = self.resolve_timeout_secs(&request.parameters);
+        let upstream_response = self
+            .execute_upstream(&upstream_request, timeout_secs)
+            .await?;
+        self.map_response(capability, upstream_response)
     }
 
     fn get_model_info(&self) -> crate::backends::ModelInfo {
