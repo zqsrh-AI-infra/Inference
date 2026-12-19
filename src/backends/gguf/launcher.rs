@@ -23,9 +23,24 @@ pub trait WorkerLauncher: Send + Sync {
     async fn launch(&self, config: &ModelConfig) -> Result<Box<dyn WorkerHandle>, InferenceError>;
 }
 
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[async_trait]
 pub trait WorkerHandle: Send + Sync {
     fn base_url(&self) -> &str;
     fn terminate(&mut self);
+
+    /// Liveness probe run before a cached worker is reused. The default asks
+    /// the worker's `/health` endpoint; test doubles may override it.
+    async fn is_healthy(&self) -> bool {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = CLIENT.get_or_init(reqwest::Client::new);
+        let url = format!("{}/health", self.base_url().trim_end_matches('/'));
+        match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, client.get(&url).send()).await {
+            Ok(Ok(response)) => response.status() == reqwest::StatusCode::OK,
+            _ => false,
+        }
+    }
 }
 
 pub struct ProcessWorkerLauncher {

@@ -12,26 +12,12 @@ use crate::inference::{
     InferenceError, InferenceRequest, InferenceResponse, Usage,
 };
 
-use super::launcher::{ProcessWorkerLauncher, WorkerHandle, WorkerLauncher};
-
-/// Coalesced cold-start state: the live worker plus a generation tag used to
-/// reset a stale handle without clobbering a concurrent respawn.
-struct WorkerSlot {
-    handle: Box<dyn WorkerHandle>,
-    generation: u64,
-}
-
-struct WorkerState {
-    slot: Option<WorkerSlot>,
-    next_generation: u64,
-}
-
-const WORKER_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+use super::launcher::{ProcessWorkerLauncher, WorkerLauncher};
+use super::worker_supervisor::{WorkerLease, WorkerSupervisor};
 
 pub struct GgufBackend {
     config: ModelConfig,
-    launcher: Arc<dyn WorkerLauncher>,
-    worker: tokio::sync::Mutex<WorkerState>,
+    supervisor: WorkerSupervisor,
     client: reqwest::Client,
     semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -49,65 +35,10 @@ impl GgufBackend {
 
         Ok(Self {
             config: config.clone(),
-            launcher,
-            worker: tokio::sync::Mutex::new(WorkerState {
-                slot: None,
-                next_generation: 0,
-            }),
+            supervisor: WorkerSupervisor::new(config, launcher),
             client: reqwest::Client::new(),
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
         })
-    }
-
-    /// Returns the worker base URL and its generation. Coalesces concurrent
-    /// cold starts on the async mutex and drops a handle that no longer answers
-    /// its liveness probe before relaunching.
-    async fn ensure_worker(&self) -> Result<(String, u64), InferenceError> {
-        let mut state = self.worker.lock().await;
-
-        if let Some(slot) = state.slot.as_ref() {
-            if self.worker_is_healthy(slot.handle.base_url()).await {
-                return Ok((slot.handle.base_url().to_string(), slot.generation));
-            }
-
-            info!(
-                "Worker for model {} failed its liveness probe, respawning",
-                self.config.id
-            );
-            state.slot = None;
-        }
-
-        if !self.config.path.exists() {
-            return Err(InferenceError::BackendError(format!(
-                "Model file not found: {:?}",
-                self.config.path
-            )));
-        }
-
-        info!("Launching llama-server for model: {}", self.config.id);
-        let handle = self.launcher.launch(&self.config).await?;
-        let base_url = handle.base_url().to_string();
-        let generation = state.next_generation;
-        state.next_generation += 1;
-        state.slot = Some(WorkerSlot { handle, generation });
-        Ok((base_url, generation))
-    }
-
-    async fn worker_is_healthy(&self, base_url: &str) -> bool {
-        let url = format!("{}/health", base_url.trim_end_matches('/'));
-        match tokio::time::timeout(WORKER_HEALTH_TIMEOUT, self.client.get(&url).send()).await {
-            Ok(Ok(response)) => response.status() == reqwest::StatusCode::OK,
-            _ => false,
-        }
-    }
-
-    /// Clears the handle only if it is still the generation that failed, so a
-    /// transport failure never clobbers a worker a concurrent request respawned.
-    async fn reset_worker_if_stale(&self, generation: u64) {
-        let mut state = self.worker.lock().await;
-        if state.slot.as_ref().map(|slot| slot.generation) == Some(generation) {
-            state.slot = None;
-        }
     }
 
     async fn infer_chat(
@@ -115,7 +46,7 @@ impl GgufBackend {
         input: serde_json::Value,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<ChatResponse, InferenceError> {
-        let (base_url, generation) = self.ensure_worker().await?;
+        let lease = self.supervisor.acquire().await?;
 
         // Own the concurrency permit for the whole upstream request lifecycle so
         // it is released exactly once, after success, failure, or timeout.
@@ -146,13 +77,13 @@ impl GgufBackend {
             body.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
         }
 
-        let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let url = format!("{}/v1/chat/completions", lease.base_url().trim_end_matches('/'));
         let timeout_secs = self.resolve_timeout_secs(parameters);
         let body = serde_json::Value::Object(body);
 
         let upstream = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            self.post_chat(&url, &body, generation),
+            self.post_chat(&url, &body, &lease),
         )
         .await
         .map_err(|_| {
@@ -169,12 +100,12 @@ impl GgufBackend {
         &self,
         url: &str,
         body: &serde_json::Value,
-        generation: u64,
+        lease: &WorkerLease,
     ) -> Result<serde_json::Value, InferenceError> {
         let response = match self.client.post(url).json(body).send().await {
             Ok(response) => response,
             Err(e) => {
-                self.reset_worker_if_stale(generation).await;
+                lease.report_failure().await;
                 return Err(InferenceError::BackendError(format!(
                     "Failed to reach llama-server at {}: {}",
                     url, e
@@ -195,7 +126,7 @@ impl GgufBackend {
             Ok(upstream) => Ok(upstream),
             Err(e) if e.is_body() => {
                 // Body read failure = connection dropped mid-response (worker died).
-                self.reset_worker_if_stale(generation).await;
+                lease.report_failure().await;
                 Err(InferenceError::BackendError(format!(
                     "Connection to llama-server dropped while reading response: {}",
                     e
@@ -226,7 +157,7 @@ impl GgufBackend {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         let embedding_input = parse_embedding_input(&raw_input)?;
-        let (base_url, generation) = self.ensure_worker().await?;
+        let lease = self.supervisor.acquire().await?;
 
         // Same permit + timeout policy as infer_chat; post_chat owns stale-handle reset.
         let _permit = self
@@ -240,13 +171,13 @@ impl GgufBackend {
         body.insert("model".to_string(), serde_json::json!(self.config.id));
         body.insert("input".to_string(), embedding_input);
 
-        let url = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
+        let url = format!("{}/v1/embeddings", lease.base_url().trim_end_matches('/'));
         let timeout_secs = self.resolve_timeout_secs(parameters);
         let body = serde_json::Value::Object(body);
 
         let upstream = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            self.post_chat(&url, &body, generation),
+            self.post_chat(&url, &body, &lease),
         )
         .await
         .map_err(|_| {
@@ -522,15 +453,11 @@ impl ModelBackend for GgufBackend {
 
     async fn warmup(&self) -> Result<(), InferenceError> {
         info!("Warming up GGUF backend for model: {}", self.config.id);
-        self.ensure_worker().await?;
-        Ok(())
+        self.supervisor.warmup().await
     }
 
     async fn shutdown(&self) -> Result<(), InferenceError> {
-        let mut state = self.worker.lock().await;
-        if let Some(mut slot) = state.slot.take() {
-            slot.handle.terminate();
-        }
+        self.supervisor.shutdown().await;
         Ok(())
     }
 }
